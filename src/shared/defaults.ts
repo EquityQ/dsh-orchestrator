@@ -1,0 +1,311 @@
+import { normalizePricingConfig } from './pricing.js'
+import { DEFAULT_PROMPT_TEMPLATE_ID, getPromptTemplatePreset } from './prompt-templates.js'
+import type {
+  ModelSelectionRef,
+  ModelsByMode,
+  OrchestrationMode,
+  OrchestratorOptions,
+  OrchestratorSettings,
+  RolePromptOverrides,
+  RunRecord,
+  RunSummary,
+  StageRole,
+  TokenUsage,
+} from './types.js'
+
+export const ORCHESTRATOR_PROVIDER_ID = 'orchestrator'
+export const ORCHESTRATOR_MODEL_TWO_LAYER = 'two-layer'
+export const ORCHESTRATOR_MODEL_THREE_LAYER = 'three-layer'
+
+export const DEFAULT_OPTIONS: OrchestratorOptions = {
+  maxReviewRounds: 2,
+  requirePlanApproval: false,
+  autoIterateOnReject: true,
+  allowReplan: true,
+  workspaceToolsEnabled: true,
+  reviewerCanRunCommands: true,
+  maxStepsPerStage: 18,
+  commandTimeoutMs: 60_000,
+}
+
+export const DEFAULT_MODELS_BY_MODE: ModelsByMode = {
+  'two-layer': {
+    planner: { followDefault: true },
+    executor: { followDefault: true },
+  },
+  'three-layer': {
+    planner: { followDefault: true },
+    executor: { followDefault: true },
+    reviewer: { followDefault: true },
+  },
+}
+
+export const DEFAULT_SETTINGS: OrchestratorSettings = {
+  defaultMode: 'three-layer',
+  models: {
+    planner: { followDefault: true },
+    executor: { followDefault: true },
+    reviewer: { followDefault: true },
+  },
+  modelsByMode: {
+    'two-layer': {
+      planner: { followDefault: true },
+      executor: { followDefault: true },
+    },
+    'three-layer': {
+      planner: { followDefault: true },
+      executor: { followDefault: true },
+      reviewer: { followDefault: true },
+    },
+  },
+  options: { ...DEFAULT_OPTIONS },
+  promptTemplateId: DEFAULT_PROMPT_TEMPLATE_ID,
+  rolePrompts: {},
+  promptOverrides: {},
+  pricing: {
+    displayCurrency: 'CNY',
+    usdToCnyRate: 7.2,
+    rules: [],
+  },
+}
+
+export function getModelsForMode(
+  settings: Pick<OrchestratorSettings, 'models' | 'modelsByMode'>,
+  mode: OrchestrationMode,
+): Record<StageRole, ModelSelectionRef> {
+  if (mode === 'two-layer') {
+    const two = settings.modelsByMode?.['two-layer']
+    const three = settings.modelsByMode?.['three-layer']
+    return {
+      planner: two?.planner ?? settings.models?.planner ?? { followDefault: true },
+      executor: two?.executor ?? settings.models?.executor ?? { followDefault: true },
+      reviewer: three?.reviewer ?? settings.models?.reviewer ?? { followDefault: true },
+    }
+  }
+  const three = settings.modelsByMode?.['three-layer']
+  return {
+    planner: three?.planner ?? settings.models?.planner ?? { followDefault: true },
+    executor: three?.executor ?? settings.models?.executor ?? { followDefault: true },
+    reviewer: three?.reviewer ?? settings.models?.reviewer ?? { followDefault: true },
+  }
+}
+
+export function createEmptyUsage(): TokenUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 0,
+  }
+}
+
+export function addUsage(base: TokenUsage, delta?: Partial<TokenUsage>): TokenUsage {
+  if (!delta) return base
+  const inputTokens = base.inputTokens + (delta.inputTokens ?? 0)
+  const outputTokens = base.outputTokens + (delta.outputTokens ?? 0)
+  const cacheReadTokens = base.cacheReadTokens + (delta.cacheReadTokens ?? 0)
+  const cacheWriteTokens = base.cacheWriteTokens + (delta.cacheWriteTokens ?? 0)
+  const deltaTotal =
+    delta.totalTokens !== undefined
+      ? delta.totalTokens
+      : (delta.inputTokens ?? 0) + (delta.outputTokens ?? 0)
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens: base.totalTokens + deltaTotal,
+  }
+}
+
+export function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const n = Math.trunc(value)
+  if (n < min) return min
+  if (n > max) return max
+  return n
+}
+
+export function normalizeOptions(raw?: Partial<OrchestratorOptions>): OrchestratorOptions {
+  return {
+    maxReviewRounds: clampInt(raw?.maxReviewRounds, 1, 5, DEFAULT_OPTIONS.maxReviewRounds),
+    requirePlanApproval:
+      typeof raw?.requirePlanApproval === 'boolean'
+        ? raw.requirePlanApproval
+        : DEFAULT_OPTIONS.requirePlanApproval,
+    autoIterateOnReject:
+      typeof raw?.autoIterateOnReject === 'boolean'
+        ? raw.autoIterateOnReject
+        : DEFAULT_OPTIONS.autoIterateOnReject,
+    allowReplan:
+      typeof raw?.allowReplan === 'boolean' ? raw.allowReplan : DEFAULT_OPTIONS.allowReplan,
+    workspaceToolsEnabled:
+      typeof raw?.workspaceToolsEnabled === 'boolean'
+        ? raw.workspaceToolsEnabled
+        : DEFAULT_OPTIONS.workspaceToolsEnabled,
+    reviewerCanRunCommands:
+      typeof raw?.reviewerCanRunCommands === 'boolean'
+        ? raw.reviewerCanRunCommands
+        : DEFAULT_OPTIONS.reviewerCanRunCommands,
+    maxStepsPerStage: clampInt(raw?.maxStepsPerStage, 1, 40, DEFAULT_OPTIONS.maxStepsPerStage),
+    commandTimeoutMs: clampInt(
+      raw?.commandTimeoutMs,
+      5_000,
+      300_000,
+      DEFAULT_OPTIONS.commandTimeoutMs,
+    ),
+  }
+}
+
+export function normalizeModelRef(raw: unknown): ModelSelectionRef {
+  if (!raw || typeof raw !== 'object') return { followDefault: true }
+  const obj = raw as Record<string, unknown>
+  if (obj.followDefault === true) return { followDefault: true }
+  if (
+    typeof obj.provider === 'string' &&
+    obj.provider.trim().length > 0 &&
+    typeof obj.model === 'string' &&
+    obj.model.trim().length > 0
+  ) {
+    const effort =
+      typeof obj.reasoningEffort === 'string' && obj.reasoningEffort.trim().length > 0
+        ? obj.reasoningEffort.trim()
+        : undefined
+    return {
+      followDefault: false,
+      provider: obj.provider.trim(),
+      model: obj.model.trim(),
+      ...(effort !== undefined ? { reasoningEffort: effort } : {}),
+    }
+  }
+  return { followDefault: true }
+}
+
+export function normalizeRolePrompts(raw: unknown): Partial<Record<StageRole, string>> {
+  if (!raw || typeof raw !== 'object') return {}
+  const obj = raw as Record<string, unknown>
+  const out: Partial<Record<StageRole, string>> = {}
+  for (const role of ['planner', 'executor', 'reviewer'] as const) {
+    const val = obj[role]
+    if (typeof val === 'string' && val.trim().length > 0) {
+      out[role] = val.trim().slice(0, 16_000)
+    }
+  }
+  return out
+}
+
+export function normalizePromptOverrides(raw: unknown): RolePromptOverrides {
+  if (!raw || typeof raw !== 'object') return {}
+  const obj = raw as Record<string, unknown>
+  const out: RolePromptOverrides = {}
+  for (const role of ['planner', 'executor', 'reviewer'] as const) {
+    const val = obj[role]
+    if (typeof val === 'string' && val.trim().length > 0) {
+      out[role] = val.trim().slice(0, 8000)
+    }
+  }
+  return out
+}
+
+export function normalizeSettings(raw: unknown): OrchestratorSettings {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const defaultMode: OrchestrationMode =
+    obj.defaultMode === 'two-layer' ? 'two-layer' : 'three-layer'
+  const rawModels =
+    obj.models && typeof obj.models === 'object' ? (obj.models as Record<string, unknown>) : {}
+  const legacyModels: Record<StageRole, ModelSelectionRef> = {
+    planner: normalizeModelRef(rawModels.planner),
+    executor: normalizeModelRef(rawModels.executor),
+    reviewer: normalizeModelRef(rawModels.reviewer),
+  }
+
+  const rawByMode =
+    obj.modelsByMode && typeof obj.modelsByMode === 'object'
+      ? (obj.modelsByMode as Record<string, unknown>)
+      : null
+
+  let modelsByMode: ModelsByMode
+  if (rawByMode) {
+    const rawTwo =
+      rawByMode['two-layer'] && typeof rawByMode['two-layer'] === 'object'
+        ? (rawByMode['two-layer'] as Record<string, unknown>)
+        : {}
+    const rawThree =
+      rawByMode['three-layer'] && typeof rawByMode['three-layer'] === 'object'
+        ? (rawByMode['three-layer'] as Record<string, unknown>)
+        : {}
+    modelsByMode = {
+      'two-layer': {
+        planner: normalizeModelRef(rawTwo.planner ?? legacyModels.planner),
+        executor: normalizeModelRef(rawTwo.executor ?? legacyModels.executor),
+      },
+      'three-layer': {
+        planner: normalizeModelRef(rawThree.planner ?? legacyModels.planner),
+        executor: normalizeModelRef(rawThree.executor ?? legacyModels.executor),
+        reviewer: normalizeModelRef(rawThree.reviewer ?? legacyModels.reviewer),
+      },
+    }
+  } else {
+    modelsByMode = {
+      'two-layer': {
+        planner: legacyModels.planner,
+        executor: legacyModels.executor,
+      },
+      'three-layer': {
+        planner: legacyModels.planner,
+        executor: legacyModels.executor,
+        reviewer: legacyModels.reviewer,
+      },
+    }
+  }
+
+  const models = getModelsForMode({ models: legacyModels, modelsByMode }, defaultMode)
+
+  const templateId =
+    typeof obj.promptTemplateId === 'string'
+      ? getPromptTemplatePreset(obj.promptTemplateId).id
+      : DEFAULT_PROMPT_TEMPLATE_ID
+  return {
+    defaultMode,
+    models,
+    modelsByMode,
+    options: normalizeOptions(
+      obj.options && typeof obj.options === 'object'
+        ? (obj.options as Partial<OrchestratorOptions>)
+        : undefined,
+    ),
+    promptTemplateId: templateId,
+    rolePrompts: normalizeRolePrompts(obj.rolePrompts),
+    promptOverrides: normalizePromptOverrides(obj.promptOverrides),
+    pricing: normalizePricingConfig(obj.pricing),
+  }
+}
+
+export function summarizeRun(run: RunRecord): RunSummary {
+  return {
+    id: run.id,
+    title: run.title,
+    mode: run.mode,
+    ...(run.workspacePath ? { workspacePath: run.workspacePath } : {}),
+    status: run.status,
+    currentRound: run.currentRound,
+    maxReviewRounds: run.maxReviewRounds,
+    ...(run.finalVerdict ? { finalVerdict: run.finalVerdict } : {}),
+    stageCount: run.stages.length,
+    totalTokens: run.totalUsage.totalTokens,
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
+    ...(run.source ? { source: run.source } : {}),
+  }
+}
+
+export function isActiveRunStatus(status: RunRecord['status']): boolean {
+  return (
+    status === 'queued' ||
+    status === 'running' ||
+    status === 'awaiting_plan_approval' ||
+    status === 'awaiting_review_decision'
+  )
+}

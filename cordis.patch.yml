@@ -1,0 +1,4 @@
+# dsh-orchestrator bundle patch
+- insert:
+    - id: dsh-orchestrator
+      name: 'dsh-orchestrator'
