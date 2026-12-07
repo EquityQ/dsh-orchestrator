@@ -628,7 +628,7 @@ const previewHtml = `<!doctype html>
         register(meta, comp) { slotMap.set(meta.name + ':' + (meta.key || meta.id), { meta, comp }); return () => {}; },
       },
     };
-    loadedModules['dsh-orchestrator'].apply(mockClientCtx);
+    loadedModules['dsh-multi-orchestrator'].apply(mockClientCtx);
 
     const h = window.React.createElement;
     const root = window.ReactDOM.createRoot(document.getElementById('app'));

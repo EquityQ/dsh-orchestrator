@@ -35,7 +35,7 @@ describe('Built client bundle', () => {
     }
 
     vm.runInNewContext(code, sandbox)
-    expect(registeredId).toBe('dsh-orchestrator')
+    expect(registeredId).toBe('dsh-multi-orchestrator')
     expect(typeof registeredFactory).toBe('function')
 
     const mockReact = {
@@ -61,7 +61,7 @@ describe('Built client bundle', () => {
       throw new Error(`Unexpected external require: ${id}`)
     })
 
-    expect(exports.name).toBe('dsh-orchestrator')
+    expect(exports.name).toBe('dsh-multi-orchestrator')
     expect(exports.inject).toEqual(['slots', 'locale'])
     expect(typeof exports.apply).toBe('function')
 

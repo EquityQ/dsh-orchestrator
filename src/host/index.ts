@@ -14,7 +14,7 @@ import { OrchestratorStore } from './store.js'
 import { registerOrchestrateTool } from './tool.js'
 import { UsageLedgerStore } from './usage-ledger.js'
 
-export const name = 'dsh-orchestrator'
+export const name = 'dsh-multi-orchestrator'
 export const inject = ['llm']
 
 export interface OrchestratorConfig {
@@ -37,18 +37,58 @@ export function apply(ctx: DshContext, config?: OrchestratorConfig): void {
   chatBridge.setEventSink(event => engine.emit(event))
 
   ctx.effect(() => {
-    const offAdapters = ctx.on('llm/adapters-updated', () => {
-      catalog.invalidate()
-      void catalog
-        .getCatalog(true)
-        .then(snap => {
+    let disposed = false
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined
+    let refreshInFlight = false
+    let refreshPending = false
+
+    const runCatalogSync = async () => {
+      if (disposed) return
+      if (refreshInFlight) {
+        refreshPending = true
+        return
+      }
+      refreshInFlight = true
+      try {
+        do {
+          refreshPending = false
+          catalog.invalidate()
+          const snap = await catalog.getCatalog(true)
+          if (disposed) return
           chatBridge.refresh()
           engine.emit({ type: 'catalog.updated', catalog: snap })
-        })
-        .catch(() => {})
+        } while (refreshPending && !disposed)
+      } catch {
+        // Ignore transient catalog lookup errors during startup or shutdown.
+      } finally {
+        refreshInFlight = false
+      }
+    }
+
+    const scheduleCatalogSync = () => {
+      if (disposed) return
+      if (refreshTimer !== undefined) {
+        clearTimeout(refreshTimer)
+      }
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined
+        void runCatalogSync()
+      }, 150)
+      refreshTimer.unref?.()
+    }
+
+    const offAdapters = ctx.on('llm/adapters-updated', () => {
+      if (disposed || chatBridge.isSelfRefreshing()) return
+      catalog.invalidate()
+      scheduleCatalogSync()
     })
 
     return () => {
+      disposed = true
+      if (refreshTimer !== undefined) {
+        clearTimeout(refreshTimer)
+        refreshTimer = undefined
+      }
       offAdapters()
       void engine.dispose()
     }

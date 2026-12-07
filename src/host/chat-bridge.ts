@@ -407,6 +407,8 @@ export class ChatOrchestratorBridge {
   private readonly sessionOverrides = new Map<string, SessionOverrideState>()
   private adapterHandle?: DshAdapterRegistrationHandle
   private enabled = false
+  private selfRefreshDepth = 0
+  private lastPublishedSignature?: string
 
   constructor(
     ctx: DshContext,
@@ -424,6 +426,10 @@ export class ChatOrchestratorBridge {
 
   setEventSink(onEvent: (event: OrchestratorSseEvent) => void): void {
     this.onEvent = onEvent
+  }
+
+  isSelfRefreshing(): boolean {
+    return this.selfRefreshDepth > 0
   }
 
   private emitPhase(state: ChatSessionState): void {
@@ -506,13 +512,26 @@ export class ChatOrchestratorBridge {
 
     if (typeof this.ctx.llm.registerAdapter === 'function') {
       this.ctx.effect(() => {
-        const handle = this.ctx.llm.registerAdapter!([ORCHESTRATOR_PROVIDER_ID], adapter)
+        let handle: DshAdapterRegistrationHandle
+        this.selfRefreshDepth += 1
+        try {
+          handle = this.ctx.llm.registerAdapter!([ORCHESTRATOR_PROVIDER_ID], adapter)
+        } finally {
+          this.selfRefreshDepth -= 1
+        }
         this.adapterHandle = handle
         this.enabled = true
+        this.lastPublishedSignature = JSON.stringify(this.buildCatalogItems())
         return () => {
           this.enabled = false
           this.adapterHandle = undefined
-          handle()
+          this.lastPublishedSignature = undefined
+          this.selfRefreshDepth += 1
+          try {
+            handle()
+          } finally {
+            this.selfRefreshDepth -= 1
+          }
         }
       }, 'dsh-orchestrator: chat llm adapter')
     }
@@ -1113,11 +1132,20 @@ export class ChatOrchestratorBridge {
     })
   }
 
-  refresh(): void {
+  refresh(force = false): void {
+    if (!this.adapterHandle?.replace) return
+    const nextSignature = JSON.stringify(this.buildCatalogItems())
+    if (!force && nextSignature === this.lastPublishedSignature) {
+      return
+    }
+    this.lastPublishedSignature = nextSignature
+    this.selfRefreshDepth += 1
     try {
-      this.adapterHandle?.replace?.([ORCHESTRATOR_PROVIDER_ID])
+      this.adapterHandle.replace([ORCHESTRATOR_PROVIDER_ID])
     } catch {
       // Adapter not active or disposed.
+    } finally {
+      this.selfRefreshDepth -= 1
     }
   }
 

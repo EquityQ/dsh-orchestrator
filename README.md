@@ -77,7 +77,19 @@
 
 ## 安装与本地开发
 
-先拉下仓库跑一遍类型检查与编译构建：
+插件已在 npm 以 `dsh-multi-orchestrator` 发布，直接安装最省事。Web 或 Headless 环境一条命令即可装好：
+
+```bash
+dsh plugin --profile web add dsh-multi-orchestrator
+```
+
+桌面端（配置目录通常在 `~/.dsh/profiles/desktop`）装完包名之后，记得把 `"dsh-multi-orchestrator"` 补进同目录下 `package.json` 的 `"bundles"` 数组，重启桌面端就能在模型列表和侧栏看到入口：
+
+```powershell
+pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" add dsh-multi-orchestrator
+```
+
+如果想从源码改着玩，拉仓库跑一遍检查并编译即可。本地开发构建出来同样可以直接挂进 DSH：
 
 ```bash
 git clone https://github.com/EquityQ/dsh-orchestrator.git
@@ -85,21 +97,13 @@ cd dsh-orchestrator
 pnpm install
 pnpm run typecheck
 pnpm run build
+
+# 挂本地构建产物（Web / Desktop 任选其一）
+dsh plugin --profile web add ./
+pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" add "<你的本地仓库目录>"
 ```
 
-Web 或 Headless 环境一条命令挂上插件目录（`--profile web`）：
-
-```bash
-dsh plugin --profile web add ./dsh-orchestrator
-```
-
-用桌面端（配置默认在 `~/.dsh/profiles/desktop`）的话，把本地目录装进去，再把 `"dsh-orchestrator"` 写进那份 `package.json` 的 `"bundles"` 数组，重启桌面端即生效：
-
-```powershell
-pnpm --dir "$env:USERPROFILE\.dsh\profiles\desktop" add "<你的本地仓库目录>/dsh-orchestrator"
-```
-
-想在不填真实 API Key 的情况下先点着玩，直接起内置预览服务就行。启动脚本会在系统临时目录塞入模拟流水和示例单价，可放心点选全部页面：
+手头没填真实 API Key 也没关系。内置预览脚本会在系统临时目录塞入模拟流水和示例单价，跑起来就能逐个页面点着试：
 
 ```bash
 pnpm run preview     # 启动预览：http://127.0.0.1:4173

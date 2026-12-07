@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -7,6 +8,8 @@ import {
   installChatOrchestratorBridge,
   prepareForwardedMessages,
 } from '../src/host/chat-bridge.js'
+import { apply } from '../src/host/index.js'
+import { ROUTE_PREFIX } from '../src/host/routes.js'
 import type {
   DshAgentLike,
   DshContext,
@@ -774,5 +777,168 @@ describe('ChatOrchestratorBridge', () => {
     // Disposing the session cleans up its ephemeral override
     await env.emitSessionDisposed({ id: 's-ovr' })
     expect(env.bridge.getSessionOverride('s-ovr')).toBeNull()
+  })
+
+  it('prevents infinite llm/adapters-updated loops when registerAdapter, replace, and dispose emit synchronously', async () => {
+    const dataDir = makeTempDir()
+    const eventHandlers = new Map<string, Array<(...args: unknown[]) => unknown>>()
+    const disposers: Array<() => void> = []
+    const adapters = new Map<string, DshLlmAdapter>()
+    let hasGoogleProvider = false
+    let listModelsCalls = 0
+    let replaceCount = 0
+    let disposeCount = 0
+    let routeHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void> | void) | undefined
+
+    const emitSync = (event: string) => {
+      for (const fn of [...(eventHandlers.get(event) ?? [])]) {
+        fn()
+      }
+    }
+
+    const ctx: DshContext = {
+      llm: {
+        registerAdapter(providers, adapter) {
+          for (const p of providers) adapters.set(p, adapter)
+          emitSync('llm/adapters-updated')
+          const handle = () => {
+            disposeCount += 1
+            for (const p of providers) adapters.delete(p)
+            emitSync('llm/adapters-updated')
+          }
+          handle.replace = (next: string[]) => {
+            replaceCount += 1
+            for (const p of providers) adapters.delete(p)
+            for (const p of next) adapters.set(p, adapter)
+            emitSync('llm/adapters-updated')
+          }
+          return handle
+        },
+        listProviders() {
+          const list = hasGoogleProvider ? [{ id: 'google', name: 'Google' }] : []
+          for (const [id, ad] of adapters) list.push(ad.providerInfo(id))
+          return list
+        },
+        async listModels(provider) {
+          const ad = adapters.get(provider)
+          if (ad) return ad.listModels(provider)
+          listModelsCalls += 1
+          return [{ provider: 'google', id: 'gemini-4-neon', name: 'gemini-4-neon' }]
+        },
+        async resolveModelInfo(provider, model) {
+          return {
+            provider,
+            id: model,
+            name: model,
+            context: { contextWindow: 128000 },
+          }
+        },
+        async *stream() {
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      },
+      effect(cb) {
+        const cleanup = cb()
+        if (typeof cleanup === 'function') disposers.push(cleanup)
+        return () => {
+          if (typeof cleanup === 'function') cleanup()
+        }
+      },
+      on(event, listener) {
+        const list = eventHandlers.get(event) ?? []
+        list.push(listener)
+        eventHandlers.set(event, list)
+        return () => {
+          const cur = eventHandlers.get(event) ?? []
+          const idx = cur.indexOf(listener)
+          if (idx >= 0) cur.splice(idx, 1)
+        }
+      },
+      inject(deps, cb) {
+        if (deps.includes('webServer')) {
+          cb({
+            ...ctx,
+            webServer: {
+              register(route) {
+                routeHandler = route.handler
+                return () => {}
+              },
+            },
+          })
+        }
+        return () => {}
+      },
+      get() {
+        return undefined
+      },
+    }
+
+    apply(ctx, { dataDir })
+    expect(replaceCount).toBe(0)
+    expect(listModelsCalls).toBe(0)
+
+    // Another provider registers -> catalog learns default model -> replace() runs once, no loop
+    hasGoogleProvider = true
+    emitSync('llm/adapters-updated')
+    await new Promise(resolve => setTimeout(resolve, 300))
+
+    expect(listModelsCalls).toBe(1)
+    expect(replaceCount).toBe(1)
+
+    // Subsequent adapter event with unchanged labels does not trigger handle.replace again
+    emitSync('llm/adapters-updated')
+    await new Promise(resolve => setTimeout(resolve, 300))
+
+    expect(listModelsCalls).toBe(2)
+    expect(replaceCount).toBe(1)
+
+    // Forced refresh via settings update (engine.updateSettings -> chatBridge.refresh(true))
+    // calls handle.replace once without re-triggering listModels via llm/adapters-updated
+    const server = createServer((req, res) => {
+      void routeHandler?.(req, res)
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const addr = server.address() as { port: number }
+      const res = await fetch(`http://127.0.0.1:${addr.port}${ROUTE_PREFIX}/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaultMode: 'two-layer' }),
+      })
+      expect(res.status).toBe(200)
+      await new Promise(resolve => setTimeout(resolve, 300))
+      expect(replaceCount).toBe(2)
+      expect(listModelsCalls).toBe(2)
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+
+    // Disposing plugin effects must not re-trigger catalog refresh
+    while (disposers.length > 0) {
+      disposers.pop()!()
+    }
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(disposeCount).toBe(1)
+    expect(listModelsCalls).toBe(2)
+
+    // Direct ChatOrchestratorBridge.refresh(true) also guards self-refreshing emissions
+    const directStore = new OrchestratorStore(makeTempDir())
+    const directCatalog = new ModelCatalogService(ctx)
+    const directBridge = installChatOrchestratorBridge(ctx, directCatalog, directStore)
+    let seenNonSelfEvent = false
+    const offCheck = ctx.on('llm/adapters-updated', () => {
+      if (!directBridge.isSelfRefreshing()) {
+        seenNonSelfEvent = true
+        void directCatalog.getCatalog(true)
+      }
+    })
+    directBridge.refresh(true)
+    offCheck()
+    while (disposers.length > 0) {
+      disposers.pop()!()
+    }
+    expect(seenNonSelfEvent).toBe(false)
+    expect(replaceCount).toBe(3)
+    expect(listModelsCalls).toBe(2)
   })
 })

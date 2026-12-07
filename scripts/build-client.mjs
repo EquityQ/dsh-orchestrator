@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
@@ -29,11 +29,12 @@ if (!result.outputFiles || result.outputFiles.length === 0) {
   throw new Error('esbuild produced no client output')
 }
 
+const pkg = JSON.parse(readFileSync(resolve(rootDir, 'package.json'), 'utf8'))
 const bundledCode = result.outputFiles[0].text
 const wrapped = [
   '/* Built by scripts/build-client.mjs for DeepSeek Harness __ModuleLoader__ */',
   'window.__ModuleLoader__.load({',
-  '  id: "dsh-orchestrator",',
+  `  id: ${JSON.stringify(pkg.name)},`,
   '  factory: (require) => {',
   '    var module = { exports: {} };',
   '    var exports = module.exports;',

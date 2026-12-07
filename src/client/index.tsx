@@ -11,7 +11,7 @@ import { en, formatText, ORCHESTRATOR_NS, zh, type TranslateFn } from './i18n.js
 import { OrchestratorMark } from './icons.js'
 import { ORCHESTRATOR_CSS, STYLE_ELEMENT_ID } from './styles.js'
 
-export const name = 'dsh-orchestrator'
+export const name = 'dsh-multi-orchestrator'
 export const inject = ['slots', 'locale']
 
 const SIDEBAR_TAB_ID = 'dsh-orchestrator'

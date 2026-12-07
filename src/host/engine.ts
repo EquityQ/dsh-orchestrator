@@ -238,7 +238,7 @@ export class OrchestratorEngine {
 
   updateSettings(next: unknown): OrchestratorSettings {
     const saved = this.store.saveSettings(next)
-    this.chatBridge?.refresh()
+    this.chatBridge?.refresh(true)
     this.emit({ type: 'settings.updated', settings: saved })
     return saved
   }

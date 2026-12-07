@@ -1,4 +1,4 @@
-# dsh-orchestrator bundle patch
+# dsh-multi-orchestrator bundle patch
 - insert:
-    - id: dsh-orchestrator
-      name: 'dsh-orchestrator'
+    - id: dsh-multi-orchestrator
+      name: 'dsh-multi-orchestrator'
