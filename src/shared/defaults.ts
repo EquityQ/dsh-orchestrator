@@ -24,8 +24,42 @@ export const DEFAULT_OPTIONS: OrchestratorOptions = {
   allowReplan: true,
   workspaceToolsEnabled: true,
   reviewerCanRunCommands: true,
+  twoLayerFinalReview: 'auto',
+  threeLayerReviewPolicy: 'adaptive',
+  reviewContextMode: 'diff-first',
   maxStepsPerStage: 18,
   commandTimeoutMs: 60_000,
+}
+
+export const FOLLOW_PLANNER_REF: ModelSelectionRef = {
+  followDefault: false,
+  followPlanner: true,
+}
+
+export type ConcreteOrDefaultModelRef = Exclude<
+  ModelSelectionRef,
+  { followDefault: false; followPlanner: true }
+>
+
+export function isFollowPlannerRef(
+  ref: ModelSelectionRef | undefined,
+): ref is { followDefault: false; followPlanner: true } {
+  return Boolean(ref && !ref.followDefault && 'followPlanner' in ref && ref.followPlanner === true)
+}
+
+export function resolveEffectiveRoleSelection(
+  models: Pick<Record<StageRole, ModelSelectionRef>, 'planner' | 'executor' | 'reviewer'>,
+  role: StageRole,
+): ConcreteOrDefaultModelRef {
+  const raw = models[role]
+  if (!isFollowPlannerRef(raw)) {
+    return raw
+  }
+  const planner = models.planner
+  if (isFollowPlannerRef(planner)) {
+    return { followDefault: true }
+  }
+  return planner
 }
 
 export const DEFAULT_MODELS_BY_MODE: ModelsByMode = {
@@ -36,7 +70,7 @@ export const DEFAULT_MODELS_BY_MODE: ModelsByMode = {
   'three-layer': {
     planner: { followDefault: true },
     executor: { followDefault: true },
-    reviewer: { followDefault: true },
+    reviewer: { followDefault: false, followPlanner: true },
   },
 }
 
@@ -45,7 +79,7 @@ export const DEFAULT_SETTINGS: OrchestratorSettings = {
   models: {
     planner: { followDefault: true },
     executor: { followDefault: true },
-    reviewer: { followDefault: true },
+    reviewer: { followDefault: false, followPlanner: true },
   },
   modelsByMode: {
     'two-layer': {
@@ -55,7 +89,7 @@ export const DEFAULT_SETTINGS: OrchestratorSettings = {
     'three-layer': {
       planner: { followDefault: true },
       executor: { followDefault: true },
-      reviewer: { followDefault: true },
+      reviewer: { followDefault: false, followPlanner: true },
     },
   },
   options: { ...DEFAULT_OPTIONS },
@@ -79,14 +113,14 @@ export function getModelsForMode(
     return {
       planner: two?.planner ?? settings.models?.planner ?? { followDefault: true },
       executor: two?.executor ?? settings.models?.executor ?? { followDefault: true },
-      reviewer: three?.reviewer ?? settings.models?.reviewer ?? { followDefault: true },
+      reviewer: three?.reviewer ?? settings.models?.reviewer ?? { followDefault: false, followPlanner: true },
     }
   }
   const three = settings.modelsByMode?.['three-layer']
   return {
     planner: three?.planner ?? settings.models?.planner ?? { followDefault: true },
     executor: three?.executor ?? settings.models?.executor ?? { followDefault: true },
-    reviewer: three?.reviewer ?? settings.models?.reviewer ?? { followDefault: true },
+    reviewer: three?.reviewer ?? settings.models?.reviewer ?? { followDefault: false, followPlanner: true },
   }
 }
 
@@ -148,6 +182,20 @@ export function normalizeOptions(raw?: Partial<OrchestratorOptions>): Orchestrat
       typeof raw?.reviewerCanRunCommands === 'boolean'
         ? raw.reviewerCanRunCommands
         : DEFAULT_OPTIONS.reviewerCanRunCommands,
+    twoLayerFinalReview:
+      raw?.twoLayerFinalReview === 'always' ||
+      raw?.twoLayerFinalReview === 'off' ||
+      raw?.twoLayerFinalReview === 'auto'
+        ? raw.twoLayerFinalReview
+        : DEFAULT_OPTIONS.twoLayerFinalReview,
+    threeLayerReviewPolicy:
+      raw?.threeLayerReviewPolicy === 'always' || raw?.threeLayerReviewPolicy === 'adaptive'
+        ? raw.threeLayerReviewPolicy
+        : DEFAULT_OPTIONS.threeLayerReviewPolicy,
+    reviewContextMode:
+      raw?.reviewContextMode === 'full' || raw?.reviewContextMode === 'diff-first'
+        ? raw.reviewContextMode
+        : DEFAULT_OPTIONS.reviewContextMode,
     maxStepsPerStage: clampInt(raw?.maxStepsPerStage, 1, 40, DEFAULT_OPTIONS.maxStepsPerStage),
     commandTimeoutMs: clampInt(
       raw?.commandTimeoutMs,
@@ -158,10 +206,18 @@ export function normalizeOptions(raw?: Partial<OrchestratorOptions>): Orchestrat
   }
 }
 
-export function normalizeModelRef(raw: unknown): ModelSelectionRef {
-  if (!raw || typeof raw !== 'object') return { followDefault: true }
+export function normalizeModelRef(
+  raw: unknown,
+  opts?: { allowFollowPlanner?: boolean; fallback?: ModelSelectionRef },
+): ModelSelectionRef {
+  const fallback = opts?.fallback ?? { followDefault: true }
+  if (raw === undefined || raw === null) return fallback
+  if (typeof raw !== 'object') return fallback
   const obj = raw as Record<string, unknown>
   if (obj.followDefault === true) return { followDefault: true }
+  if (obj.followPlanner === true) {
+    return opts?.allowFollowPlanner ? { followDefault: false, followPlanner: true } : { followDefault: true }
+  }
   if (
     typeof obj.provider === 'string' &&
     obj.provider.trim().length > 0 &&
@@ -179,7 +235,7 @@ export function normalizeModelRef(raw: unknown): ModelSelectionRef {
       ...(effort !== undefined ? { reasoningEffort: effort } : {}),
     }
   }
-  return { followDefault: true }
+  return fallback
 }
 
 export function normalizeRolePrompts(raw: unknown): Partial<Record<StageRole, string>> {
@@ -217,7 +273,10 @@ export function normalizeSettings(raw: unknown): OrchestratorSettings {
   const legacyModels: Record<StageRole, ModelSelectionRef> = {
     planner: normalizeModelRef(rawModels.planner),
     executor: normalizeModelRef(rawModels.executor),
-    reviewer: normalizeModelRef(rawModels.reviewer),
+    reviewer: normalizeModelRef(rawModels.reviewer, {
+      allowFollowPlanner: true,
+      fallback: { followDefault: false, followPlanner: true },
+    }),
   }
 
   const rawByMode =
@@ -243,7 +302,10 @@ export function normalizeSettings(raw: unknown): OrchestratorSettings {
       'three-layer': {
         planner: normalizeModelRef(rawThree.planner ?? legacyModels.planner),
         executor: normalizeModelRef(rawThree.executor ?? legacyModels.executor),
-        reviewer: normalizeModelRef(rawThree.reviewer ?? legacyModels.reviewer),
+        reviewer: normalizeModelRef(rawThree.reviewer ?? legacyModels.reviewer, {
+          allowFollowPlanner: true,
+          fallback: { followDefault: false, followPlanner: true },
+        }),
       },
     }
   } else {

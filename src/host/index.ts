@@ -134,7 +134,21 @@ export { OrchestratorEngine } from './engine.js'
 export { mountOrchestratorRoutes, ROUTE_PREFIX } from './routes.js'
 export { OrchestratorStore } from './store.js'
 export { UsageLedgerStore, resolveTimeBounds } from './usage-ledger.js'
-export { WorkspaceToolKit, resolveSafePath } from './workspace-tools.js'
-export { parsePlanOutput, parseReviewOutput, buildStagePrompts } from './prompts.js'
+export {
+  WorkspaceToolKit,
+  resolveSafePath,
+} from './workspace-tools.js'
+export {
+  buildExecutorVerificationDigest,
+  captureGitDiffSnapshot,
+  compactMessagesForReview,
+} from './review-context.js'
+export {
+  parsePlanOutput,
+  parseReviewOutput,
+  buildStagePrompts,
+  extractFinalReviewSignal,
+  extractSkipReviewSignal,
+} from './prompts.js'
 export { runAgenticStage } from './llm-runner.js'
 export type * from './dsh-types.js'

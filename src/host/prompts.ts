@@ -6,14 +6,18 @@ import type {
   ParsedPlan,
   ParsedReview,
   PlanStep,
+  ReviewContextMode,
   ReviewDimension,
   ReviewFinding,
   ReviewVerdict,
   StageRole,
+  ThreeLayerReviewPolicy,
+  TwoLayerFinalReviewMode,
 } from '../shared/types.js'
 
 export interface PromptBuildInput {
   role: StageRole
+  stageKind?: 'plan' | 'execute' | 'review' | 'final_review'
   mode: OrchestrationMode
   round: number
   maxRounds: number
@@ -21,6 +25,12 @@ export interface PromptBuildInput {
   workspacePath?: string
   hasTools: boolean
   reviewerCanRunCommands: boolean
+  twoLayerFinalReview?: TwoLayerFinalReviewMode
+  threeLayerReviewPolicy?: ThreeLayerReviewPolicy
+  reviewContextMode?: ReviewContextMode
+  diffSnapshot?: string
+  verificationDigest?: string
+  finalReviewReason?: string
   planText?: string
   executorText?: string
   modifiedFiles?: string[]
@@ -53,6 +63,66 @@ export function buildStagePrompts(input: PromptBuildInput): {
   const workspaceNotice = input.workspacePath
     ? `Workspace root: ${input.workspacePath}`
     : 'No workspace directory is attached; operate purely by reasoning and structured synthesis.'
+
+  if (input.stageKind === 'final_review') {
+    const verifyTools = !input.hasTools
+      ? 'No workspace tools are available; spot-check the Executor report rigorously against your approved plan and acceptance criteria.'
+      : input.reviewerCanRunCommands
+        ? 'Read-only inspection tools PLUS `run_command` are available to independently verify builds/tests. Never modify files.'
+        : 'Read-only inspection tools (`list_directory`, `read_file`, `search_files`, `grep_search`, `git_inspect`) are available. Spot-check changed files against your approved plan without modifying files.'
+
+    const systemPrompt = [
+      'You are the Thinking & Planning Layer (Layer 1: Planner — Final Spot-Check) inside DeepSeek Harness Orchestrator.',
+      roleInstruction,
+      '',
+      '## Runtime Protocol & Output Contract',
+      workspaceNotice,
+      verifyTools,
+      'You originally designed the plan for this task. Spot-check Executor deliverables for completeness, plan adherence, regression risks, and verification evidence.',
+      LANGUAGE_RULE,
+      '',
+      '- Provide a concise verification summary in Markdown.',
+      '- At the very end of your response, append a fenced JSON block tagged ```orchestrator-review with the exact shape:',
+      '```orchestrator-review',
+      '{',
+      '  "verdict": "APPROVE",',
+      '  "score": 92,',
+      '  "summary": "Concise final spot-check summary",',
+      '  "dimensions": [',
+      '    { "name": "Plan Adherence", "score": 95, "note": "All steps satisfied" },',
+      '    { "name": "Verification", "score": 90, "note": "Checks observed" }',
+      '  ],',
+      '  "findings": [],',
+      '  "revisionInstructions": "Concrete fix instructions if verdict is not APPROVE"',
+      '}',
+      '```',
+    ].join('\n')
+
+    const modifiedSection =
+      input.modifiedFiles && input.modifiedFiles.length > 0
+        ? `## Modified Files Recorded\n${input.modifiedFiles.map(f => `- ${f}`).join('\n')}`
+        : '## Modified Files Recorded\n(none recorded by orchestrator tools)'
+
+    const executorReport =
+      input.executorText && input.reviewContextMode === 'diff-first' && input.executorText.length > 6000
+        ? `${input.executorText.slice(0, 5997)}...`
+        : input.executorText
+
+    const userMessage = [
+      `## Original User Task\n${input.userPrompt}`,
+      input.finalReviewReason ? `## Final Spot-Check Trigger\n${input.finalReviewReason}` : '',
+      input.planText ? `## Your Approved Plan\n${input.planText}` : '',
+      modifiedSection,
+      input.diffSnapshot ? `## Live Git Diff Snapshot\n${input.diffSnapshot}` : '',
+      input.verificationDigest ? `## Executor Verification Evidence\n${input.verificationDigest}` : '',
+      executorReport ? `## Executor Report (Round ${input.round})\n${executorReport}` : '',
+      'Perform your read-only final spot-check now and issue a structured verdict.',
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
+    return { systemPrompt, userMessage }
+  }
 
   if (input.role === 'planner') {
     const toolGuide = input.hasTools
@@ -115,6 +185,15 @@ export function buildStagePrompts(input: PromptBuildInput): {
         ? 'If you discover a fundamental blocker in the plan that cannot be resolved locally without changing the architecture, stop and output a line starting with `[NEED_REPLAN: <concise reason>]`.'
         : ''
 
+    const finalCheckNote =
+      input.mode === 'two-layer' && input.twoLayerFinalReview === 'auto'
+        ? 'Before finishing, self-check all changes against the plan. If the change is localized and verified clean, deliver directly. If the change spans critical/multi-file logic, required workarounds, or lacks full automated verification, append `[REQUEST_FINAL_REVIEW: <concise reason>]` on its own line so Layer 1 Planner performs a read-only final spot-check.'
+        : input.mode === 'two-layer' && input.twoLayerFinalReview === 'always'
+          ? 'After you conclude, Layer 1 Planner will automatically perform a read-only final spot-check of your deliverables against the plan.'
+          : input.mode === 'three-layer' && input.threeLayerReviewPolicy === 'adaptive' && input.round === 1
+            ? 'Layer 3 Reviewer will audit your work by default. ONLY if this change is a genuinely trivial, localized (<3 files), fully verified edit (e.g. typo/copy/single-line tweak) where independent audit adds zero value, you may append `[SKIP_REVIEW: <concise reason>]` on its own line to fast-track delivery.'
+            : ''
+
     const systemPrompt = [
       'You are the Execution Layer (Layer 2: Executor) inside DeepSeek Harness Orchestrator.',
       roleInstruction,
@@ -123,6 +202,7 @@ export function buildStagePrompts(input: PromptBuildInput): {
       workspaceNotice,
       toolGuide,
       replanNote,
+      finalCheckNote,
       LANGUAGE_RULE,
       'Conclude with a concise, factual summary of deliverables, modified files, and observed verification results.',
     ]
@@ -203,11 +283,24 @@ export function buildStagePrompts(input: PromptBuildInput): {
       ? `## Modified Files Recorded\n${input.modifiedFiles.map(f => `- ${f}`).join('\n')}`
       : '## Modified Files Recorded\n(none recorded by orchestrator tools)'
 
+  const diffFirstNote =
+    input.reviewContextMode === 'diff-first'
+      ? '*(Diff-first review context: live diff and verification outputs are attached below; use read-only tools only for targeted deeper inspection.)*'
+      : ''
+
+  const boundedExecutorText =
+    input.executorText && input.reviewContextMode === 'diff-first' && input.executorText.length > 6000
+      ? `${input.executorText.slice(0, 5997)}...`
+      : input.executorText
+
   const userMessage = [
     `## Original User Task\n${input.userPrompt}`,
     input.planText ? `## Approved Plan\n${input.planText}` : '',
     modifiedSection,
-    input.executorText ? `## Executor Report (Round ${input.round})\n${input.executorText}` : '',
+    input.diffSnapshot ? `## Live Git Diff Snapshot\n${input.diffSnapshot}` : '',
+    input.verificationDigest ? `## Executor Verification Evidence\n${input.verificationDigest}` : '',
+    boundedExecutorText ? `## Executor Report (Round ${input.round})\n${boundedExecutorText}` : '',
+    diffFirstNote,
     `Review Round ${input.round} of ${input.maxRounds}. Perform an independent audit now.`,
   ]
     .filter(Boolean)
@@ -373,6 +466,16 @@ export function parseReviewOutput(text: string): ParsedReview {
 
 export function extractReplanSignal(text: string): string | undefined {
   const match = text.match(/\[NEED_REPLAN:\s*([^\]]+)\]/i)
+  return match ? match[1].trim() : undefined
+}
+
+export function extractFinalReviewSignal(text: string): string | undefined {
+  const match = text.match(/\[REQUEST_FINAL_REVIEW:\s*([^\]]+)\]/i)
+  return match ? match[1].trim() : undefined
+}
+
+export function extractSkipReviewSignal(text: string): string | undefined {
+  const match = text.match(/\[SKIP_REVIEW:\s*([^\]]+)\]/i)
   return match ? match[1].trim() : undefined
 }
 

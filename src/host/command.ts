@@ -1,6 +1,17 @@
-import type { OrchestrationMode, RunRecord } from '../shared/types.js'
+import { isFollowPlannerRef } from '../shared/defaults.js'
+import type { ModelSelectionRef, OrchestrationMode, RunRecord } from '../shared/types.js'
 import type { DshCommandsService, DshContext } from './dsh-types.js'
 import type { OrchestratorEngine } from './engine.js'
+
+function formatCommandModelRef(ref: ModelSelectionRef, plannerRef?: ModelSelectionRef): string {
+  if (isFollowPlannerRef(ref)) {
+    if (plannerRef && !isFollowPlannerRef(plannerRef)) {
+      return `Follow Planner (${formatCommandModelRef(plannerRef)})`
+    }
+    return 'Follow Planner'
+  }
+  return ref.followDefault ? 'DSH Default' : `${ref.provider}/${ref.model}`
+}
 
 function resolveSessionWorkspace(ctx: DshContext, session: unknown, engine: OrchestratorEngine): string | undefined {
   if (session && typeof session === 'object') {
@@ -100,9 +111,9 @@ export function registerOrchestrateCommand(
             '       /orchestrate status',
             '',
             `Current default mode: ${settings.defaultMode}`,
-            `Planner model: ${settings.models.planner.followDefault ? 'DSH Default' : `${settings.models.planner.provider}/${settings.models.planner.model}`}`,
-            `Executor model: ${settings.models.executor.followDefault ? 'DSH Default' : `${settings.models.executor.provider}/${settings.models.executor.model}`}`,
-            `Reviewer model: ${settings.models.reviewer.followDefault ? 'DSH Default' : `${settings.models.reviewer.provider}/${settings.models.reviewer.model}`}`,
+            `Planner model: ${formatCommandModelRef(settings.models.planner)}`,
+            `Executor model: ${formatCommandModelRef(settings.models.executor)}`,
+            `Reviewer model: ${formatCommandModelRef(settings.models.reviewer, settings.models.planner)}`,
           ].join('\n'),
         }
       }

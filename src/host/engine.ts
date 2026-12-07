@@ -6,6 +6,7 @@ import {
   isActiveRunStatus,
   normalizeModelRef,
   normalizeOptions,
+  resolveEffectiveRoleSelection,
   summarizeRun,
 } from '../shared/defaults.js'
 import {
@@ -36,10 +37,16 @@ import type { DshContext } from './dsh-types.js'
 import { isAbortError, runAgenticStage } from './llm-runner.js'
 import {
   buildStagePrompts,
+  extractFinalReviewSignal,
   extractReplanSignal,
+  extractSkipReviewSignal,
   parsePlanOutput,
   parseReviewOutput,
 } from './prompts.js'
+import {
+  buildExecutorVerificationDigest,
+  captureGitDiffSnapshot,
+} from './review-context.js'
 import type { OrchestratorStore } from './store.js'
 import { UsageLedgerStore } from './usage-ledger.js'
 import { type ToolAccessTier, WorkspaceToolKit } from './workspace-tools.js'
@@ -69,6 +76,12 @@ function makeAbortError(message = 'Run aborted by user'): Error {
   const err = new Error(message)
   err.name = 'AbortError'
   return err
+}
+
+function cleanFinalSummary(text: string): string {
+  return text
+    .replace(/^\s*\[(?:REQUEST_FINAL_REVIEW|SKIP_REVIEW):[^\]]*\]\s*$/gim, '')
+    .trim()
 }
 
 /**
@@ -290,7 +303,7 @@ export class OrchestratorEngine {
         ? normalizeModelRef(input.models.executor)
         : modeModels.executor,
       reviewer: input.models?.reviewer
-        ? normalizeModelRef(input.models.reviewer)
+        ? normalizeModelRef(input.models.reviewer, { allowFollowPlanner: true })
         : modeModels.reviewer,
     }
     const workspacePath =
@@ -354,6 +367,7 @@ export class OrchestratorEngine {
       workspacePath: overrides?.workspacePath ?? existing.workspacePath,
       models: overrides?.models ?? existing.models,
       options: overrides?.options ?? existing.options,
+      promptTemplateId: overrides?.promptTemplateId ?? existing.promptTemplateId,
       source: overrides?.source ?? 'ui',
     })
   }
@@ -449,22 +463,32 @@ export class OrchestratorEngine {
 
     const runStage = async (params: {
       role: StageRole
+      stageKind?: 'plan' | 'execute' | 'review' | 'final_review'
       round: number
       planText?: string
       executorText?: string
+      diffSnapshot?: string
+      verificationDigest?: string
+      finalReviewReason?: string
       previousReview?: ParsedReview
       previousReviewText?: string
       userFeedback?: string
       replanReason?: string
     }): Promise<StageRecord> => {
       signal.throwIfAborted()
-      const route = await this.catalog.resolveRoleRoute(run.models[params.role], signal)
+      const effectiveSelection = resolveEffectiveRoleSelection(run.models, params.role)
+      const route = await this.catalog.resolveRoleRoute(
+        effectiveSelection,
+        signal,
+        run.models.planner,
+      )
       signal.throwIfAborted()
 
       const stage: StageRecord = {
         id: randomUUID(),
         round: params.round,
         role: params.role,
+        ...(params.stageKind ? { stageKind: params.stageKind } : {}),
         status: 'running',
         provider: route.provider,
         model: route.model,
@@ -482,13 +506,20 @@ export class OrchestratorEngine {
 
       let toolTier: ToolAccessTier = 'none'
       if (hasTools) {
-        if (params.role === 'planner') toolTier = 'readonly'
-        else if (params.role === 'executor') toolTier = 'full'
-        else toolTier = run.options.reviewerCanRunCommands ? 'verify' : 'readonly'
+        if (params.stageKind === 'final_review') {
+          toolTier = run.options.reviewerCanRunCommands ? 'verify' : 'readonly'
+        } else if (params.role === 'planner') {
+          toolTier = 'readonly'
+        } else if (params.role === 'executor') {
+          toolTier = 'full'
+        } else {
+          toolTier = run.options.reviewerCanRunCommands ? 'verify' : 'readonly'
+        }
       }
 
       const { systemPrompt, userMessage } = buildStagePrompts({
         role: params.role,
+        stageKind: params.stageKind,
         mode: run.mode,
         round: params.round,
         maxRounds: run.maxReviewRounds,
@@ -496,6 +527,12 @@ export class OrchestratorEngine {
         workspacePath: run.workspacePath,
         hasTools,
         reviewerCanRunCommands: run.options.reviewerCanRunCommands,
+        twoLayerFinalReview: run.options.twoLayerFinalReview,
+        threeLayerReviewPolicy: run.options.threeLayerReviewPolicy,
+        reviewContextMode: run.options.reviewContextMode,
+        diffSnapshot: params.diffSnapshot,
+        verificationDigest: params.verificationDigest,
+        finalReviewReason: params.finalReviewReason,
         planText: params.planText,
         executorText: params.executorText,
         modifiedFiles: toolKit.getModifiedFiles(),
@@ -566,12 +603,13 @@ export class OrchestratorEngine {
         stage.usage = res.usage
         stage.stepsCount = res.stepsCount
 
-        if (params.role === 'planner') {
-          stage.parsedPlan = parsePlanOutput(res.outputText)
-        } else if (params.role === 'reviewer') {
+        if (params.role === 'reviewer' || params.stageKind === 'final_review') {
           stage.parsedReview = parseReviewOutput(res.outputText)
+        } else if (params.role === 'planner') {
+          stage.parsedPlan = parsePlanOutput(res.outputText)
         }
 
+        const ledgerPhase = params.stageKind === 'final_review' ? 'final_review' : stage.role
         run.totalUsage = addUsage(run.totalUsage, stage.usage)
         persistRun()
         const usageEntry = this.usageLedger.record({
@@ -584,7 +622,7 @@ export class OrchestratorEngine {
           turnPromptPreview: run.title,
           round: stage.round,
           role: stage.role,
-          phase: stage.role,
+          phase: ledgerPhase,
           provider: stage.provider,
           model: stage.model,
           ...(stage.reasoningEffort ? { reasoningEffort: stage.reasoningEffort } : {}),
@@ -624,7 +662,7 @@ export class OrchestratorEngine {
           turnPromptPreview: run.title,
           round: stage.round,
           role: stage.role,
-          phase: stage.role,
+          phase: params.stageKind === 'final_review' ? 'final_review' : stage.role,
           provider: stage.provider,
           model: stage.model,
           ...(stage.reasoningEffort ? { reasoningEffort: stage.reasoningEffort } : {}),
@@ -740,8 +778,145 @@ export class OrchestratorEngine {
           lastExecutorStage = execStage
         }
 
+        const finalReviewReason =
+          run.options.twoLayerFinalReview === 'always'
+            ? 'always-enabled'
+            : run.options.twoLayerFinalReview === 'auto'
+              ? extractFinalReviewSignal(lastExecutorStage.outputText)
+              : undefined
+
+        if (finalReviewReason) {
+          const diffSnapshot =
+            run.options.reviewContextMode === 'diff-first'
+              ? await captureGitDiffSnapshot(run.workspacePath, {
+                  signal,
+                  modifiedFiles: toolKit.getModifiedFiles(),
+                })
+              : undefined
+          const verificationDigest = buildExecutorVerificationDigest(lastExecutorStage.toolCalls)
+          const finalCheck = await runStage({
+            role: 'planner',
+            stageKind: 'final_review',
+            round: run.currentRound,
+            planText: planStage.outputText,
+            executorText: lastExecutorStage.outputText,
+            diffSnapshot,
+            verificationDigest,
+            finalReviewReason,
+          })
+          const review = finalCheck.parsedReview!
+
+          if (review.verdict === 'APPROVE') {
+            run.status = 'completed'
+            run.finalVerdict = 'APPROVE'
+            run.finalSummary = cleanFinalSummary(lastExecutorStage.outputText)
+            run.finishedAt = Date.now()
+            persistRun()
+            this.emit({ type: 'run.updated', run: structuredClone(run) })
+            return structuredClone(run)
+          }
+
+          if (!run.options.autoIterateOnReject) {
+            const decision = await this.waitForGate(
+              run,
+              controller,
+              'review_decision',
+              finalCheck.id,
+              `Planner Final Spot-Check returned ${review.verdict}. Choose to revise, replan, accept as-is, or abort.`,
+            )
+            run.pendingGate = undefined
+
+            if (decision.action === 'abort') {
+              run.status = 'aborted'
+              run.finalVerdict = review.verdict
+              run.finishedAt = Date.now()
+              persistRun()
+              this.emit({ type: 'run.updated', run: structuredClone(run) })
+              return structuredClone(run)
+            }
+
+            if (decision.action === 'accept') {
+              run.status = 'completed'
+              run.finalVerdict = review.verdict
+              run.finalSummary = cleanFinalSummary(lastExecutorStage.outputText)
+              run.finishedAt = Date.now()
+              persistRun()
+              this.emit({ type: 'run.updated', run: structuredClone(run) })
+              return structuredClone(run)
+            }
+
+            const nextRound = run.currentRound + 1
+            run.status = 'running'
+            run.currentRound = nextRound
+            persistRun()
+            this.emit({ type: 'run.updated', run: structuredClone(run) })
+
+            const feedback = decision.feedback?.trim() || undefined
+            if (decision.action === 'replan') {
+              const revisedPlan = await planWithOptionalGate({
+                round: nextRound,
+                previousReview: review,
+                previousReviewText: finalCheck.outputText,
+                replanReason: review.revisionInstructions || review.summary,
+                userFeedback: feedback,
+              })
+              if (!revisedPlan) {
+                run.status = 'aborted'
+                run.finishedAt = Date.now()
+                persistRun()
+                this.emit({ type: 'run.updated', run: structuredClone(run) })
+                return structuredClone(run)
+              }
+              planStage = revisedPlan
+            }
+
+            const followExec = await runStage({
+              role: 'executor',
+              round: nextRound,
+              planText: planStage.outputText,
+              previousReview: review,
+              previousReviewText: finalCheck.outputText,
+              userFeedback: feedback,
+            })
+            lastExecutorStage = followExec
+          } else {
+            const nextRound = run.currentRound + 1
+            run.currentRound = nextRound
+            persistRun()
+            this.emit({ type: 'run.updated', run: structuredClone(run) })
+
+            if (review.verdict === 'NEEDS_REPLAN' && run.options.allowReplan) {
+              const revisedPlan = await planWithOptionalGate({
+                round: nextRound,
+                previousReview: review,
+                previousReviewText: finalCheck.outputText,
+                replanReason: review.revisionInstructions || review.summary,
+              })
+              if (!revisedPlan) {
+                run.status = 'aborted'
+                run.finishedAt = Date.now()
+                persistRun()
+                this.emit({ type: 'run.updated', run: structuredClone(run) })
+                return structuredClone(run)
+              }
+              planStage = revisedPlan
+            }
+
+            const followExec = await runStage({
+              role: 'executor',
+              round: nextRound,
+              planText: planStage.outputText,
+              previousReview: review,
+              previousReviewText: finalCheck.outputText,
+            })
+            lastExecutorStage = followExec
+          }
+
+          run.finalVerdict = review.verdict
+        }
+
         run.status = 'completed'
-        run.finalSummary = lastExecutorStage.outputText
+        run.finalSummary = cleanFinalSummary(lastExecutorStage.outputText)
         run.finishedAt = Date.now()
         persistRun()
         this.emit({ type: 'run.updated', run: structuredClone(run) })
@@ -751,6 +926,7 @@ export class OrchestratorEngine {
       // Three-Layer Mode: Think -> Execute -> Review (with bounded iterations & gates)
       let userFeedback: string | undefined
       let pendingReplanReason: string | undefined
+      let didReplan = false
 
       for (let round = 1; round <= run.maxReviewRounds; round += 1) {
         run.currentRound = round
@@ -775,6 +951,7 @@ export class OrchestratorEngine {
           planStage = revisedPlan
           pendingReplanReason = undefined
           userFeedback = undefined
+          didReplan = true
         }
 
         const execStage = await runStage({
@@ -791,14 +968,40 @@ export class OrchestratorEngine {
         const execReplan = run.options.allowReplan ? extractReplanSignal(execStage.outputText) : undefined
         if (execReplan && round < run.maxReviewRounds) {
           pendingReplanReason = execReplan
+          didReplan = true
           continue
         }
+
+        if (run.options.threeLayerReviewPolicy === 'adaptive' && round === 1 && !didReplan) {
+          const skipReason = extractSkipReviewSignal(execStage.outputText)
+          const guardrailBlocked = toolKit.getModifiedFiles().length >= 3 || didReplan
+          if (skipReason && !guardrailBlocked) {
+            run.reviewSkippedReason = skipReason
+            run.status = 'completed'
+            run.finalSummary = cleanFinalSummary(lastExecutorStage.outputText)
+            run.finishedAt = Date.now()
+            persistRun()
+            this.emit({ type: 'run.updated', run: structuredClone(run) })
+            return structuredClone(run)
+          }
+        }
+
+        const diffSnapshot =
+          run.options.reviewContextMode === 'diff-first'
+            ? await captureGitDiffSnapshot(run.workspacePath, {
+                signal,
+                modifiedFiles: toolKit.getModifiedFiles(),
+              })
+            : undefined
+        const verificationDigest = buildExecutorVerificationDigest(execStage.toolCalls)
 
         const reviewStage = await runStage({
           role: 'reviewer',
           round,
           planText: planStage.outputText,
           executorText: execStage.outputText,
+          diffSnapshot,
+          verificationDigest,
         })
         lastReviewStage = reviewStage
         const review = reviewStage.parsedReview!

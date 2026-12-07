@@ -1,5 +1,5 @@
 import { useState, type KeyboardEvent } from 'react'
-import { getModelsForMode } from '../../shared/defaults.js'
+import { getModelsForMode, isFollowPlannerRef } from '../../shared/defaults.js'
 import { BUILTIN_PROMPT_TEMPLATES } from '../../shared/prompt-templates.js'
 import type {
   ChatBridgeStatus,
@@ -9,8 +9,11 @@ import type {
   OrchestrationMode,
   OrchestratorOptions,
   OrchestratorSettings,
+  ReviewContextMode,
   StageRole,
   StartRunInput,
+  ThreeLayerReviewPolicy,
+  TwoLayerFinalReviewMode,
   WorkspaceOption,
 } from '../../shared/types.js'
 import type { TranslateFn } from '../i18n.js'
@@ -130,7 +133,9 @@ export function TaskComposer({
     { models: settings.models, modelsByMode },
     mode,
   )
-  const anyCustomModel = roles.some(r => !activeModeModels[r].followDefault)
+  const anyCustomModel = roles.some(r =>
+    r === 'reviewer' ? !isFollowPlannerRef(activeModeModels[r]) : !activeModeModels[r].followDefault,
+  )
 
   const updateActiveRoleModel = (role: StageRole, next: ModelSelectionRef) => {
     setModelsByMode(prev => {
@@ -169,7 +174,7 @@ export function TaskComposer({
             'three-layer': {
               planner: { followDefault: true },
               executor: { followDefault: true },
-              reviewer: { followDefault: true },
+              reviewer: { followDefault: false, followPlanner: true },
             },
           },
     )
@@ -379,6 +384,7 @@ export function TaskComposer({
               key={`${mode}:${role}`}
               role={role}
               value={activeModeModels[role]}
+              plannerValue={role === 'reviewer' ? activeModeModels.planner : undefined}
               catalog={catalog}
               onChange={next => updateActiveRoleModel(role, next)}
               t={t}
@@ -491,6 +497,81 @@ export function TaskComposer({
               </select>
             </div>
 
+            {mode === 'two-layer' ? (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12.5, fontWeight: 500 }}>{t('opt.twoLayerFinalReview')}</span>
+                <div className="dsh-orch-effort-row">
+                  {(
+                    [
+                      ['auto', 'opt.twoLayerReview.auto'],
+                      ['always', 'opt.twoLayerReview.always'],
+                      ['off', 'opt.twoLayerReview.off'],
+                    ] as const
+                  ).map(([val, key]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className="dsh-orch-pill-btn"
+                      data-active={options.twoLayerFinalReview === val}
+                      onClick={() =>
+                        setOptions(o => ({ ...o, twoLayerFinalReview: val as TwoLayerFinalReviewMode }))
+                      }
+                    >
+                      {t(key)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12.5, fontWeight: 500 }}>{t('opt.threeLayerReviewPolicy')}</span>
+                <div className="dsh-orch-effort-row">
+                  {(
+                    [
+                      ['adaptive', 'opt.threeLayerReview.adaptive'],
+                      ['always', 'opt.threeLayerReview.always'],
+                    ] as const
+                  ).map(([val, key]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className="dsh-orch-pill-btn"
+                      data-active={options.threeLayerReviewPolicy === val}
+                      onClick={() =>
+                        setOptions(o => ({ ...o, threeLayerReviewPolicy: val as ThreeLayerReviewPolicy }))
+                      }
+                    >
+                      {t(key)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12.5, fontWeight: 500 }}>{t('opt.reviewContextMode')}</span>
+              <div className="dsh-orch-effort-row">
+                {(
+                  [
+                    ['diff-first', 'opt.reviewContext.diffFirst'],
+                    ['full', 'opt.reviewContext.full'],
+                  ] as const
+                ).map(([val, key]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className="dsh-orch-pill-btn"
+                    data-active={options.reviewContextMode === val}
+                    onClick={() =>
+                      setOptions(o => ({ ...o, reviewContextMode: val as ReviewContextMode }))
+                    }
+                  >
+                    {t(key)}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {mode === 'three-layer' && (
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                 <span style={{ fontSize: 12.5, fontWeight: 500 }}>{t('opt.maxReviewRounds')}</span>
@@ -534,7 +615,7 @@ export function TaskComposer({
               onToggle={v => setOptions(o => ({ ...o, requirePlanApproval: v }))}
             />
 
-            {mode === 'three-layer' && (
+            {(mode === 'three-layer' || options.twoLayerFinalReview !== 'off') && (
               <ToggleRow
                 label={t('opt.autoIterateOnReject')}
                 hint={t('opt.autoIterateOnRejectHint')}
@@ -557,14 +638,15 @@ export function TaskComposer({
               onToggle={v => setOptions(o => ({ ...o, workspaceToolsEnabled: v }))}
             />
 
-            {mode === 'three-layer' && options.workspaceToolsEnabled && (
-              <ToggleRow
-                label={t('opt.reviewerCanRunCommands')}
-                hint={t('opt.reviewerCanRunCommandsHint')}
-                checked={options.reviewerCanRunCommands}
-                onToggle={v => setOptions(o => ({ ...o, reviewerCanRunCommands: v }))}
-              />
-            )}
+            {(mode === 'three-layer' || options.twoLayerFinalReview !== 'off') &&
+              options.workspaceToolsEnabled && (
+                <ToggleRow
+                  label={t('opt.reviewerCanRunCommands')}
+                  hint={t('opt.reviewerCanRunCommandsHint')}
+                  checked={options.reviewerCanRunCommands}
+                  onToggle={v => setOptions(o => ({ ...o, reviewerCanRunCommands: v }))}
+                />
+              )}
           </div>
         )}
       </section>

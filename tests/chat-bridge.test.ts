@@ -8,7 +8,7 @@ import {
   installChatOrchestratorBridge,
   prepareForwardedMessages,
 } from '../src/host/chat-bridge.js'
-import { apply } from '../src/host/index.js'
+import { apply, compactMessagesForReview } from '../src/host/index.js'
 import { ROUTE_PREFIX } from '../src/host/routes.js'
 import type {
   DshAgentLike,
@@ -940,5 +940,506 @@ describe('ChatOrchestratorBridge', () => {
     expect(seenNonSelfEvent).toBe(false)
     expect(replaceCount).toBe(3)
     expect(listModelsCalls).toBe(2)
+  })
+
+  it('supports 2-layer self-check final spot-check (auto & always) and attaches verdict to usage ledger', async () => {
+    const env = createMockDshRuntime()
+    env.store.saveSettings({
+      ...env.store.getSettings(),
+      modelsByMode: {
+        'two-layer': {
+          planner: { followDefault: false, provider: 'google', model: 'gemini-4-neon' },
+          executor: { followDefault: false, provider: 'deepseek', model: 'deepseek-v4.1' },
+        },
+        'three-layer': {
+          planner: { followDefault: false, provider: 'google', model: 'gemini-4-neon' },
+          executor: { followDefault: false, provider: 'deepseek', model: 'deepseek-v4.1' },
+          reviewer: { followDefault: false, followPlanner: true },
+        },
+      },
+      options: {
+        ...env.store.getSettings().options,
+        twoLayerFinalReview: 'auto',
+      },
+    })
+
+    const adapter = env.adapters.get(ORCHESTRATOR_PROVIDER_ID)!
+    const injectedAuto: DshLlmMessage[] = []
+    const agentAuto = makeAgent('s-2l-auto', ORCHESTRATOR_MODEL_TWO_LAYER, injectedAuto)
+    const userAuto: DshLlmMessage = {
+      id: 'u-auto',
+      role: 'user',
+      content: [{ type: 'text', text: 'Audit and fix auth flow' }],
+      source: { kind: 'user' },
+    }
+
+    await env.runPreStep({
+      agent: agentAuto,
+      messages: [userAuto],
+      step: 1,
+      turn: 1,
+      modelSelection: agentAuto.model!.current(),
+    })
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan\n1. Update auth' },
+      { agent: agentAuto },
+    )
+
+    // In 2-layer auto, request_final_review is exposed during executing
+    expect(
+      await env.registeredTools.get('orchestrator_request_final_review')!.opts!.when!({
+        agent: agentAuto,
+        modelSelection: agentAuto.model!.current(),
+      }),
+    ).toBe(true)
+
+    const reqFinal = (await env.registeredTools
+      .get('orchestrator_request_final_review')!
+      .def.execute({ reason: 'Modified multi-file auth middleware' }, { agent: agentAuto })) as {
+      phase: string
+    }
+    expect(reqFinal.phase).toBe('final_review')
+    expect(env.bridge.getActiveSessionSnapshot('s-2l-auto')?.phase).toBe('final_review')
+
+    // Write tools must be denied during final_review
+    const deniedEdit = (await env.runPreExecute({ name: 'edit', agent: agentAuto })) as {
+      kind: string
+    }
+    expect(deniedEdit.kind).toBe('deny')
+
+    // Stream routes back to Planner (google)
+    for await (const _c of adapter.stream({
+      provider: ORCHESTRATOR_PROVIDER_ID,
+      model: ORCHESTRATOR_MODEL_TWO_LAYER,
+      sessionId: 's-2l-auto',
+      messages: [userAuto],
+    })) {
+      // consume
+    }
+    expect(env.streamCalls.at(-1)!.provider).toBe('google')
+
+    // Submit review APPROVE -> settles to done & annotates ledger entry with phase=final_review
+    const subRes = (await env.registeredTools.get('orchestrator_submit_review')!.def.execute(
+      { verdict: 'APPROVE', score: 97, summary: 'Verified clean' },
+      { agent: agentAuto },
+    )) as { nextPhase: string }
+    expect(subRes.nextPhase).toBe('done')
+    const repAuto = env.usageLedger.getSessionReport('s-2l-auto')
+    expect(repAuto.turns[0].verdict).toBe('APPROVE')
+    expect(repAuto.turns[0].score).toBe(97)
+    expect(repAuto.turns[0].steps.some(s => s.phase === 'final_review')).toBe(true)
+
+    // Now test 2-layer always mode + REQUEST_CHANGES bounded rework -> clean done on round 2 stop
+    env.store.saveSettings({
+      ...env.store.getSettings(),
+      options: {
+        ...env.store.getSettings().options,
+        twoLayerFinalReview: 'always',
+      },
+    })
+    const injectedAlways: DshLlmMessage[] = []
+    const agentAlways = makeAgent('s-2l-always', ORCHESTRATOR_MODEL_TWO_LAYER, injectedAlways)
+    const userAlways: DshLlmMessage = {
+      id: 'u-always',
+      role: 'user',
+      content: [{ type: 'text', text: 'Add rate limiter' }],
+      source: { kind: 'user' },
+    }
+    await env.runPreStep({
+      agent: agentAlways,
+      messages: [userAlways],
+      step: 1,
+      turn: 1,
+      modelSelection: agentAlways.model!.current(),
+    })
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan\n1. Add limiter' },
+      { agent: agentAlways },
+    )
+
+    // turn-stopping automatically hands off to final_review
+    await env.emitTurnStopping({ agent: agentAlways, turn: 1 })
+    expect(injectedAlways).toHaveLength(1)
+    expect(injectedAlways[0].content[0].text).toContain('Final Spot-Check')
+    expect(env.bridge.getActiveSessionSnapshot('s-2l-always')?.phase).toBe('final_review')
+
+    // Planner spots a gap -> returns to Executor round 2
+    const rejRes = (await env.registeredTools.get('orchestrator_submit_review')!.def.execute(
+      { verdict: 'REQUEST_CHANGES', score: 68, summary: 'Handle Burst=0' },
+      { agent: agentAlways },
+    )) as { nextPhase: string; round: number }
+    expect(rejRes.nextPhase).toBe('executing')
+    expect(rejRes.round).toBe(2)
+
+    // Round 2 Executor stops -> finalReviewCount already 1 -> settles cleanly without infinite loop
+    await env.emitTurnStopping({ agent: agentAlways, turn: 1 })
+    expect(injectedAlways).toHaveLength(1)
+    expect(env.bridge.getActiveSessionSnapshot('s-2l-always')?.phase).toBe('done')
+  })
+
+  it('supports 3-layer adaptive fast-track completion with multi-file guardrail and followPlanner routing', async () => {
+    const env = createMockDshRuntime()
+    env.store.saveSettings({
+      ...env.store.getSettings(),
+      modelsByMode: {
+        'two-layer': {
+          planner: { followDefault: false, provider: 'google', model: 'gemini-4-neon' },
+          executor: { followDefault: false, provider: 'deepseek', model: 'deepseek-v4.1' },
+        },
+        'three-layer': {
+          planner: { followDefault: false, provider: 'google', model: 'gemini-4-neon' },
+          executor: { followDefault: false, provider: 'deepseek', model: 'deepseek-v4.1' },
+          reviewer: { followDefault: false, followPlanner: true },
+        },
+      },
+      options: {
+        ...env.store.getSettings().options,
+        threeLayerReviewPolicy: 'adaptive',
+      },
+    })
+
+    const adapter = env.adapters.get(ORCHESTRATOR_PROVIDER_ID)!
+    const modelItems = await adapter.listModels(ORCHESTRATOR_PROVIDER_ID)
+    expect(modelItems[1].description).toContain('同规划')
+
+    // Case 1: Localized 1-file edit fast-tracks past Reviewer
+    const injectedFast: DshLlmMessage[] = []
+    const agentFast = makeAgent('s-fast', ORCHESTRATOR_MODEL_THREE_LAYER, injectedFast)
+    const msgFast: DshLlmMessage = {
+      id: 'u-fast',
+      role: 'user',
+      content: [{ type: 'text', text: 'Fix typo in README' }],
+      source: { kind: 'user' },
+    }
+    await env.runPreStep({
+      agent: agentFast,
+      messages: [msgFast],
+      step: 1,
+      turn: 1,
+      modelSelection: agentFast.model!.current(),
+    })
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan\n1. Fix typo' },
+      { agent: agentFast },
+    )
+    await env.runPreExecute({
+      name: 'edit_file',
+      arguments: { path: 'README.md' },
+      agent: agentFast,
+    })
+
+    const skipRes = (await env.registeredTools
+      .get('orchestrator_complete_without_review')!
+      .def.execute({ reason: 'Single-word typo fix verified cleanly' }, { agent: agentFast })) as {
+      phase: string
+      fastTracked: boolean
+    }
+    expect(skipRes.fastTracked).toBe(true)
+    expect(skipRes.phase).toBe('done')
+
+    // Finalizer stream when reviewSkipped=true must stay on executor (deepseek), NOT reviewer
+    for await (const _c of adapter.stream({
+      provider: ORCHESTRATOR_PROVIDER_ID,
+      model: ORCHESTRATOR_MODEL_THREE_LAYER,
+      sessionId: 's-fast',
+      messages: [msgFast],
+    })) {
+      // consume
+    }
+    expect(env.streamCalls.at(-1)!.provider).toBe('deepseek')
+    await env.emitTurnStopping({ agent: agentFast, turn: 1 })
+    expect(injectedFast).toHaveLength(0)
+
+    // Case 2: >=3 modified files triggers guardrail and forces followPlanner Reviewer (google)
+    const agentGuard = makeAgent('s-guard', ORCHESTRATOR_MODEL_THREE_LAYER, [])
+    await env.runPreStep({
+      agent: agentGuard,
+      messages: [{ id: 'u-guard', role: 'user', content: [{ type: 'text', text: 'Refactor 3 files' }], source: { kind: 'user' } }],
+      step: 1,
+      turn: 1,
+      modelSelection: agentGuard.model!.current(),
+    })
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan\n1. Edit three files' },
+      { agent: agentGuard },
+    )
+    for (const file of ['src/a.ts', 'src/b.ts', 'src/c.ts']) {
+      await env.runPreExecute({ name: 'edit_file', arguments: { path: file }, agent: agentGuard })
+    }
+
+    const blockedRes = (await env.registeredTools
+      .get('orchestrator_complete_without_review')!
+      .def.execute({ reason: 'Looks simple' }, { agent: agentGuard })) as {
+      phase: string
+      fastTracked: boolean
+    }
+    expect(blockedRes.fastTracked).toBe(false)
+    expect(blockedRes.phase).toBe('reviewing')
+
+    // Next stream routes via followPlanner -> google/gemini-4-neon!
+    for await (const _c of adapter.stream({
+      provider: ORCHESTRATOR_PROVIDER_ID,
+      model: ORCHESTRATOR_MODEL_THREE_LAYER,
+      sessionId: 's-guard',
+      messages: [],
+    })) {
+      // consume
+    }
+    expect(env.streamCalls.at(-1)!.provider).toBe('google')
+    expect(env.streamCalls.at(-1)!.model).toBe('gemini-4-neon')
+
+    // Case 3: Prior replan activates guardrail even on 1-file edit
+    const agentReplan = makeAgent('s-replan-guard', ORCHESTRATOR_MODEL_THREE_LAYER, [])
+    await env.runPreStep({
+      agent: agentReplan,
+      messages: [{ id: 'u-rep', role: 'user', content: [{ type: 'text', text: 'Small edit after replan' }], source: { kind: 'user' } }],
+      step: 1,
+      turn: 1,
+      modelSelection: agentReplan.model!.current(),
+    })
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan v1' },
+      { agent: agentReplan },
+    )
+    await env.registeredTools.get('orchestrator_request_replan')!.def.execute(
+      { reason: 'Adjust module boundary' },
+      { agent: agentReplan },
+    )
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan v2' },
+      { agent: agentReplan },
+    )
+    await env.runPreExecute({ name: 'edit_file', arguments: { path: 'src/only.ts' }, agent: agentReplan })
+    const blockedAfterReplan = (await env.registeredTools
+      .get('orchestrator_complete_without_review')!
+      .def.execute({ reason: '1 file only' }, { agent: agentReplan })) as {
+      phase: string
+      fastTracked: boolean
+    }
+    expect(blockedAfterReplan.fastTracked).toBe(false)
+    expect(blockedAfterReplan.phase).toBe('reviewing')
+  })
+
+  it('preserves phase across multi-step agent/pre-step calls and nudges once before settling', async () => {
+    const env = createMockDshRuntime()
+    const injected: DshLlmMessage[] = []
+    const agent = makeAgent('s-prestep', ORCHESTRATOR_MODEL_THREE_LAYER, injected)
+    const u1: DshLlmMessage = {
+      id: 'human-1',
+      role: 'user',
+      content: [{ type: 'text', text: 'First task' }],
+      source: { kind: 'user' },
+    }
+    const u2: DshLlmMessage = {
+      id: 'human-2',
+      role: 'user',
+      content: [{ type: 'text', text: 'Second task' }],
+      source: { kind: 'user' },
+    }
+
+    await env.runPreStep({
+      agent,
+      messages: [u1],
+      step: 1,
+      turn: 1,
+      modelSelection: agent.model!.current(),
+    })
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan\n1. Do step' },
+      { agent },
+    )
+    expect(env.bridge.getActiveSessionSnapshot('s-prestep')?.phase).toBe('executing')
+
+    // Cumulative history on step=2 with same human message must NOT reset executing back to planning!
+    await env.runPreStep({
+      agent,
+      messages: [
+        u1,
+        {
+          id: 'a-plan',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Handing off' }],
+          source: { kind: 'model', provider: 'google', model: 'gemini-4-neon' },
+        },
+      ],
+      step: 2,
+      turn: 1,
+      modelSelection: agent.model!.current(),
+    })
+    expect(env.bridge.getActiveSessionSnapshot('s-prestep')?.phase).toBe('executing')
+
+    // Reviewer handoff -> Reviewer stops without calling submit_review -> nudged once -> next stop settles done
+    await env.emitTurnStopping({ agent, turn: 1 })
+    expect(env.bridge.getActiveSessionSnapshot('s-prestep')?.phase).toBe('reviewing')
+    expect(injected).toHaveLength(1)
+
+    await env.emitTurnStopping({ agent, turn: 1 })
+    expect(injected).toHaveLength(2)
+    expect(injected[1].content[0].text).toContain('[Orchestrator Reminder]')
+    expect(env.bridge.getActiveSessionSnapshot('s-prestep')?.phase).toBe('reviewing')
+
+    await env.emitTurnStopping({ agent, turn: 1 })
+    expect(injected).toHaveLength(2)
+    expect(env.bridge.getActiveSessionSnapshot('s-prestep')?.phase).toBe('done')
+
+    // Sending a genuinely new human message resets immediately to planning
+    await env.runPreStep({
+      agent,
+      messages: [u1, u2],
+      step: 1,
+      turn: 1,
+      modelSelection: agent.model!.current(),
+    })
+    expect(env.bridge.getActiveSessionSnapshot('s-prestep')?.phase).toBe('planning')
+  })
+
+  it('compacts noisy pre-review traces in diff-first mode with zero orphan tool pairs', () => {
+    // Case A: Notice-triggered review handoff
+    const noticeHistory: DshLlmMessage[] = [
+      {
+        id: 'sys',
+        role: 'system',
+        content: [{ type: 'text', text: 'System prompt' }],
+        source: { kind: 'system-prompt' },
+      },
+      {
+        id: 'u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'Fix parser edge case' }],
+        source: { kind: 'user' },
+      },
+      {
+        id: 'a-read',
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'tc-read', name: 'read_file', arguments: '{"path":"src/p.ts"}' }],
+        source: { kind: 'model', provider: 'google', model: 'gemini-4-neon' },
+      },
+      {
+        id: 't-read',
+        role: 'tool',
+        toolCallId: 'tc-read',
+        content: [{ type: 'text', text: 'HUGE_NOISY_FILE_CONTENT_SHOULD_BE_COMPACTED' }],
+        source: { kind: 'tool', callId: 'tc-read' },
+      },
+      {
+        id: 'a-exec',
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'tc-cmd', name: 'run_command', arguments: '{"command":"pnpm test"}' }],
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4.1' },
+      },
+      {
+        id: 't-cmd',
+        role: 'tool',
+        toolCallId: 'tc-cmd',
+        content: [{ type: 'text', text: '7 tests passed' }],
+        source: { kind: 'tool', callId: 'tc-cmd' },
+      },
+      {
+        id: 'a-summary',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Fixed null handling and verified all tests pass.' }],
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4.1' },
+      },
+      {
+        id: 'handoff',
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: '[Orchestrator Handoff] Layer 2 Executor has finished Round 1/2.\nNow Layer 3 Reviewer takes over in independent audit mode.\nCall orchestrator_submit_review.',
+          },
+        ],
+        source: { kind: 'orchestrator-handoff', form: 'notice' },
+      },
+      {
+        id: 'a-rev-read',
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'tc-rev', name: 'read_file', arguments: '{"path":"src/p.ts"}' }],
+        source: { kind: 'model', provider: 'google', model: 'gemini-4-neon' },
+      },
+      {
+        id: 't-rev-read',
+        role: 'tool',
+        toolCallId: 'tc-rev',
+        content: [{ type: 'text', text: 'Post-handoff read output must remain intact' }],
+        source: { kind: 'tool', callId: 'tc-rev' },
+      },
+    ]
+
+    const compacted = compactMessagesForReview(noticeHistory, {
+      planText: '# Plan\n1. Fix null check',
+      modifiedFiles: ['src/p.ts'],
+      diffSnapshot: 'diff --git a/src/p.ts b/src/p.ts',
+    })
+
+    const combinedText = compacted.map(m => m.content.map(b => ('text' in b ? b.text : '')).join('')).join('\n')
+    expect(combinedText).not.toContain('HUGE_NOISY_FILE_CONTENT_SHOULD_BE_COMPACTED')
+    expect(combinedText).toContain('pnpm test')
+    expect(combinedText).toContain('diff --git a/src/p.ts b/src/p.ts')
+    expect(combinedText).toContain('Post-handoff read output must remain intact')
+    expect(compacted.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'user', 'assistant', 'tool'])
+
+    // Verify 100% tool-call <-> tool pairing
+    const callIds = new Set<string>()
+    for (const m of compacted) {
+      if (m.role === 'assistant') {
+        for (const b of m.content) {
+          if (b.type === 'tool-call') callIds.add(b.id)
+        }
+      } else if (m.role === 'tool') {
+        expect(callIds.has(m.toolCallId)).toBe(true)
+      }
+    }
+
+    // Case B: Tool-triggered entry (`orchestrator_request_final_review`) keeps matching tool-call paired!
+    const toolTriggered: DshLlmMessage[] = [
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Update config' }], source: { kind: 'user' } },
+      {
+        id: 'a-read-1',
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'tc-old', name: 'read_file', arguments: '{"path":"a.ts"}' }],
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4.1' },
+      },
+      {
+        id: 't-read-1',
+        role: 'tool',
+        toolCallId: 'tc-old',
+        content: [{ type: 'text', text: 'OLD_READ_NOISE' }],
+        source: { kind: 'tool', callId: 'tc-old' },
+      },
+      {
+        id: 'a-final',
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'Done updating config.' },
+          {
+            type: 'tool-call',
+            id: 'tc-req-final',
+            name: 'orchestrator_request_final_review',
+            arguments: '{"reason":"Check schema"}',
+          },
+        ],
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4.1' },
+      },
+      {
+        id: 't-final',
+        role: 'tool',
+        toolCallId: 'tc-req-final',
+        content: [{ type: 'text', text: 'Handed off to Layer 1 Planner for Final Spot-Check' }],
+        source: { kind: 'tool', callId: 'tc-req-final' },
+      },
+    ]
+
+    const compactedTool = compactMessagesForReview(toolTriggered, {
+      planText: '# Plan\nUpdate config',
+      modifiedFiles: ['a.ts'],
+    })
+    expect(compactedTool.map(m => m.role)).toEqual(['user', 'assistant', 'tool'])
+    const ownerAssistant = compactedTool[1] as Extract<DshLlmMessage, { role: 'assistant' }>
+    expect(ownerAssistant.content.some(b => b.type === 'tool-call' && b.id === 'tc-req-final')).toBe(true)
+    const serializedToolCase = compactedTool
+      .map(m => m.content.map(b => ('text' in b ? b.text : '')).join(''))
+      .join('\n')
+    expect(serializedToolCase).not.toContain('OLD_READ_NOISE')
   })
 })

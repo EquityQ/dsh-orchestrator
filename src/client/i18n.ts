@@ -63,6 +63,7 @@ export const zh: Record<string, string> = {
 
   'phase.planning': '思考规划中',
   'phase.executing': '执行实施中',
+  'phase.final_review': '规划终审中',
   'phase.reviewing': '独立审查中',
   'phase.done': '本轮完成',
 
@@ -165,6 +166,8 @@ export const zh: Record<string, string> = {
   'role.reviewer.hint': '独立核验实现细节、运行验证命令并给出裁决评分',
 
   'model.followDefault': '跟随 DSH 当前默认模型',
+  'model.followPlanner': '跟随规划层模型 (推荐)',
+  'model.followPlannerHint': '复用规划层模型与推理强度，减少跨模型切换并提升前缀缓存命中',
   'model.defaultTag': '默认',
   'model.effort': '推理强度',
   'model.effortAuto': '模型默认',
@@ -194,6 +197,19 @@ export const zh: Record<string, string> = {
   'opt.workspaceToolsEnabledHint': '规划层只读、执行层可编辑与跑命令、审查层独立核验',
   'opt.reviewerCanRunCommands': '允许审查层运行验证命令',
   'opt.reviewerCanRunCommandsHint': '审查层可执行测试/类型检查以独立复核结果（不修改文件）',
+  'opt.twoLayerFinalReview': '两层模式 · 执行后规划终审',
+  'opt.twoLayerFinalReviewHint': '智能自检允许执行模型在跨文件/高风险改动时按需回交规划层只读抽检，小改动直接交付',
+  'opt.twoLayerReview.auto': '执行模型自检按需回交 (推荐)',
+  'opt.twoLayerReview.always': '每次必经规划终审',
+  'opt.twoLayerReview.off': '关闭终审（直接交付）',
+  'opt.threeLayerReviewPolicy': '三层模式 · 自适应快速通道',
+  'opt.threeLayerReviewPolicyHint': '纯微调（<3 个文件且未重规划）可由执行层确认后直通交付；多文件或重规划自动强审',
+  'opt.threeLayerReview.adaptive': '自适应直通（带护栏，推荐）',
+  'opt.threeLayerReview.always': '始终独立审查',
+  'opt.reviewContextMode': '审查上下文投喂策略',
+  'opt.reviewContextModeHint': 'Diff 优先自动压缩执行过程噪音，聚焦 Plan + 实时 Git Diff + 测试证据以省 Token 并提准',
+  'opt.reviewContext.diffFirst': 'Diff + 摘要优先（推荐）',
+  'opt.reviewContext.full': '保留完整历史消息',
 
   'history.title': '运行记录',
   'history.empty': '暂无编排记录',
@@ -225,6 +241,8 @@ export const zh: Record<string, string> = {
   'stage.acceptance': '验收标准',
   'stage.risks': '风险与注意事项',
   'stage.reviewCardTitle': '审查评分卡',
+  'stage.finalReviewBadge': '规划终审',
+  'stage.fastTrackedBadge': '自检直通',
   'stage.findings': '问题与建议',
   'stage.revisionHint': '返工指引',
 
@@ -247,6 +265,7 @@ export const zh: Record<string, string> = {
   'settings.catalogTitle': 'DSH 已连接模型清单',
   'settings.errorBoundary': 'Orchestrator 界面渲染异常，点击重试。',
   'settings.retry': '重新加载',
+  'settings.unsaved': '有未保存更改',
 }
 
 export const en: Record<string, string> = {
@@ -312,6 +331,7 @@ export const en: Record<string, string> = {
 
   'phase.planning': 'Planning',
   'phase.executing': 'Executing',
+  'phase.final_review': 'Final Spot-Check',
   'phase.reviewing': 'Reviewing',
   'phase.done': 'Settled',
 
@@ -414,6 +434,8 @@ export const en: Record<string, string> = {
   'role.reviewer.hint': 'Independently audits code/results, scores quality, and issues verdict',
 
   'model.followDefault': 'Follow DSH Default Model',
+  'model.followPlanner': 'Follow Planner Model (Recommended)',
+  'model.followPlannerHint': 'Reuses Planner model & effort to maximize prefix cache hits',
   'model.defaultTag': 'Default',
   'model.effort': 'Reasoning Effort',
   'model.effortAuto': 'Model Default',
@@ -443,6 +465,19 @@ export const en: Record<string, string> = {
   'opt.workspaceToolsEnabledHint': 'Planner is read-only; Executor can edit & test; Reviewer audits independently',
   'opt.reviewerCanRunCommands': 'Allow Reviewer to run verification commands',
   'opt.reviewerCanRunCommandsHint': 'Lets Layer 3 run tests/typechecks directly without modifying files',
+  'opt.twoLayerFinalReview': '2-Layer Post-Execution Spot-Check',
+  'opt.twoLayerFinalReviewHint': 'Self-check lets Executor return to Planner on risky/multi-file edits while fast-tracking simple ones',
+  'opt.twoLayerReview.auto': 'Executor Self-Check (Recommended)',
+  'opt.twoLayerReview.always': 'Always Spot-Check',
+  'opt.twoLayerReview.off': 'Off (Deliver Directly)',
+  'opt.threeLayerReviewPolicy': '3-Layer Adaptive Review Gate',
+  'opt.threeLayerReviewPolicyHint': 'Trivial <3-file verified edits may fast-track; multi-file or replanned work always enforces Layer 3 audit',
+  'opt.threeLayerReview.adaptive': 'Adaptive Fast-Track + Guardrail (Recommended)',
+  'opt.threeLayerReview.always': 'Always Independent Review',
+  'opt.reviewContextMode': 'Review Context Compaction',
+  'opt.reviewContextModeHint': 'Diff-first compacts noisy file-read traces into Plan + live git diff + verification digest',
+  'opt.reviewContext.diffFirst': 'Diff + Digest First (Recommended)',
+  'opt.reviewContext.full': 'Full History',
 
   'history.title': 'Run History',
   'history.empty': 'No runs yet',
@@ -475,6 +510,8 @@ export const en: Record<string, string> = {
   'stage.acceptance': 'Acceptance Criteria',
   'stage.risks': 'Risks & Mitigations',
   'stage.reviewCardTitle': 'Review Scorecard',
+  'stage.finalReviewBadge': 'Final Spot-Check',
+  'stage.fastTrackedBadge': 'Fast-Tracked',
   'stage.findings': 'Findings',
   'stage.revisionHint': 'Revision Guidance',
 
@@ -497,6 +534,7 @@ export const en: Record<string, string> = {
   'settings.catalogTitle': 'Connected DSH Models',
   'settings.errorBoundary': 'Orchestrator panel encountered a render error.',
   'settings.retry': 'Reload Panel',
+  'settings.unsaved': 'Unsaved changes',
 }
 
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string

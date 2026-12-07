@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +7,7 @@ import { ModelCatalogService } from '../src/host/catalog.js'
 import type { DshContext, DshLlmStreamChunk, DshLlmStreamOptions } from '../src/host/dsh-types.js'
 import { OrchestratorEngine } from '../src/host/engine.js'
 import { OrchestratorStore } from '../src/host/store.js'
+import { normalizeSettings } from '../src/shared/defaults.js'
 import type { OrchestratorSseEvent, RunRecord } from '../src/shared/types.js'
 
 const tempDirs: string[] = []
@@ -440,5 +442,230 @@ describe('OrchestratorEngine', () => {
     const recovered = store2.getRun('stale-run-1')
     expect(recovered?.status).toBe('interrupted')
     expect(recovered?.stages[0].status).toBe('aborted')
+  })
+
+  it('runs 2-layer Planner final spot-check when Executor requests it and handles REQUEST_CHANGES rework', async () => {
+    let execCount = 0
+    const seenToolNamesByCall: Array<{ role: string; tools: string[] }> = []
+    const { engine } = createHarness(opts => {
+      const sys = getSystemText(opts)
+      const toolNames = (opts.tools ?? []).map(t => t.name)
+      if (sys.includes('Final Spot-Check')) {
+        seenToolNamesByCall.push({ role: 'final_review', tools: toolNames })
+        return textChunks(
+          '```orchestrator-review\n{"verdict":"REQUEST_CHANGES","score":72,"summary":"Add null guard","findings":[],"revisionInstructions":"Handle null input"}\n```',
+        )
+      }
+      if (sys.includes('Layer 1: Planner')) {
+        seenToolNamesByCall.push({ role: 'planner', tools: toolNames })
+        return textChunks(
+          '```orchestrator-plan\n{"summary":"Build module","steps":[{"id":"S1","title":"Write","detail":"Write"}],"acceptanceCriteria":[],"risks":[]}\n```',
+        )
+      }
+      execCount += 1
+      seenToolNamesByCall.push({ role: 'executor', tools: toolNames })
+      if (execCount === 1) {
+        return textChunks(
+          'Implemented core parser.\n[REQUEST_FINAL_REVIEW: touched shared parser and untested edge path]',
+        )
+      }
+      return textChunks('Added null guard and verified.')
+    })
+
+    const run = engine.startRun({
+      prompt: 'Update shared parser',
+      mode: 'two-layer',
+      options: {
+        twoLayerFinalReview: 'auto',
+        autoIterateOnReject: true,
+        workspaceToolsEnabled: true,
+      },
+    })
+    const settled = (await engine.waitForRun(run.id)) as RunRecord
+    expect(settled.status).toBe('completed')
+    expect(settled.finalVerdict).toBe('REQUEST_CHANGES')
+    expect(settled.finalSummary).toBe('Added null guard and verified.')
+    expect(settled.stages.map(s => `${s.role}:${s.stageKind ?? s.role}`)).toEqual([
+      'planner:planner',
+      'executor:executor',
+      'planner:final_review',
+      'executor:executor',
+    ])
+    const finalStageCall = seenToolNamesByCall.find(c => c.role === 'final_review')
+    expect(finalStageCall?.tools).not.toContain('write_file')
+    expect(finalStageCall?.tools).not.toContain('edit_file')
+  })
+
+  it('supports 3-layer adaptive [SKIP_REVIEW:] fast-track on 1-file edits and blocks when >=3 files change', async () => {
+    // Fast-track on 1 modified file
+    const h1 = createHarness(opts => {
+      const sys = getSystemText(opts)
+      if (sys.includes('Layer 1: Planner')) {
+        return textChunks('```orchestrator-plan\n{"summary":"Typo fix","steps":[],"acceptanceCriteria":[],"risks":[]}\n```')
+      }
+      if (sys.includes('Layer 2: Executor')) {
+        const hasToolResult = opts.messages.some(m => m.role === 'tool')
+        if (!hasToolResult) {
+          return (async function* () {
+            yield {
+              type: 'block-end',
+              index: 0,
+              block: {
+                type: 'tool-call',
+                id: 'w1',
+                name: 'write_file',
+                arguments: JSON.stringify({ path: 'one.txt', content: 'fixed' }),
+              },
+            }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          })()
+        }
+        return textChunks('Fixed typo in one.txt.\n[SKIP_REVIEW: Trivial single-file typo fix]')
+      }
+      throw new Error('Reviewer must not run on fast-tracked 1-file edit')
+    })
+
+    const run1 = h1.engine.startRun({
+      prompt: 'Fix typo in one.txt',
+      mode: 'three-layer',
+      workspacePath: h1.workspaceDir,
+      options: { threeLayerReviewPolicy: 'adaptive' },
+    })
+    const settled1 = (await h1.engine.waitForRun(run1.id)) as RunRecord
+    expect(settled1.status).toBe('completed')
+    expect(settled1.reviewSkippedReason).toBe('Trivial single-file typo fix')
+    expect(settled1.stages.map(s => s.role)).toEqual(['planner', 'executor'])
+    expect(settled1.finalSummary).toBe('Fixed typo in one.txt.')
+
+    // Guardrail activates when >=3 files were modified
+    let step = 0
+    const h2 = createHarness(opts => {
+      const sys = getSystemText(opts)
+      if (sys.includes('Layer 1: Planner')) {
+        return textChunks('```orchestrator-plan\n{"summary":"Multi-file","steps":[],"acceptanceCriteria":[],"risks":[]}\n```')
+      }
+      if (sys.includes('Layer 3: Reviewer')) {
+        return textChunks('```orchestrator-review\n{"verdict":"APPROVE","score":91,"summary":"Checked all 3 files","findings":[]}\n```')
+      }
+      step += 1
+      if (step <= 3) {
+        const file = `f${step}.txt`
+        return (async function* () {
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: `wf-${step}`,
+              name: 'write_file',
+              arguments: JSON.stringify({ path: file, content: `v${step}` }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        })()
+      }
+      return textChunks('Edited 3 files.\n[SKIP_REVIEW: Should be blocked by guardrail]')
+    })
+
+    const run2 = h2.engine.startRun({
+      prompt: 'Edit 3 files',
+      mode: 'three-layer',
+      workspacePath: h2.workspaceDir,
+      options: { threeLayerReviewPolicy: 'adaptive' },
+    })
+    const settled2 = (await h2.engine.waitForRun(run2.id)) as RunRecord
+    expect(settled2.status).toBe('completed')
+    expect(settled2.reviewSkippedReason).toBeUndefined()
+    expect(settled2.finalVerdict).toBe('APPROVE')
+    expect(settled2.stages.map(s => s.role)).toEqual(['planner', 'executor', 'reviewer'])
+  })
+
+  it('resolves Reviewer followPlanner by default, attaches live git diff + verification digest in diff-first mode, and preserves promptTemplateId on rerun', async () => {
+    let reviewerUserMsg = ''
+    let stepNum = 0
+    const { workspaceDir, engine } = createHarness(opts => {
+      const sys = getSystemText(opts)
+      if (sys.includes('Layer 1: Planner')) {
+        return textChunks('```orchestrator-plan\n{"summary":"Git repo test","steps":[],"acceptanceCriteria":[],"risks":[]}\n```')
+      }
+      if (sys.includes('Layer 3: Reviewer')) {
+        reviewerUserMsg = getUserText(opts)
+        return textChunks('```orchestrator-review\n{"verdict":"APPROVE","score":95,"summary":"Verified git diff","findings":[]}\n```')
+      }
+      stepNum += 1
+      if (stepNum === 1) {
+        return (async function* () {
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: 'edit-tracked',
+              name: 'write_file',
+              arguments: JSON.stringify({ path: 'app.txt', content: 'v2\n' }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        })()
+      }
+      if (stepNum === 2) {
+        return (async function* () {
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: {
+              type: 'tool-call',
+              id: 'cmd-check',
+              name: 'run_command',
+              arguments: JSON.stringify({ command: 'node -e "console.log(123)"' }),
+            },
+          }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        })()
+      }
+      return textChunks('Updated app.txt and ran node check.')
+    })
+
+    // Initialize a real git repo in workspaceDir so captureGitDiffSnapshot sees a live unified diff
+    execFileSync('git', ['init'], { cwd: workspaceDir, windowsHide: true })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspaceDir, windowsHide: true })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspaceDir, windowsHide: true })
+    writeFileSync(path.join(workspaceDir, 'app.txt'), 'v1\n', 'utf8')
+    execFileSync('git', ['add', 'app.txt'], { cwd: workspaceDir, windowsHide: true })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: workspaceDir, windowsHide: true })
+
+    // Backward compat: explicit followDefault: true stays true; omitted reviewer uses followPlanner
+    const legacyNorm = normalizeSettings({ models: { reviewer: { followDefault: true } } })
+    expect(legacyNorm.models.reviewer).toEqual({ followDefault: true })
+    const freshNorm = normalizeSettings({})
+    expect(freshNorm.models.reviewer).toEqual({ followDefault: false, followPlanner: true })
+
+    const run = engine.startRun({
+      prompt: 'Update app.txt cleanly',
+      mode: 'three-layer',
+      workspacePath: workspaceDir,
+      promptTemplateId: 'strict-audit',
+      models: {
+        planner: { followDefault: false, provider: 'mock', model: 'exec-fast' },
+        executor: { followDefault: false, provider: 'mock', model: 'exec-fast' },
+        reviewer: { followDefault: false, followPlanner: true },
+      },
+      options: { reviewContextMode: 'diff-first' },
+    })
+
+    const settled = (await engine.waitForRun(run.id)) as RunRecord
+    expect(settled.status).toBe('completed')
+    // Reviewer followed planner model ('exec-fast')
+    expect(settled.stages[2].model).toBe('exec-fast')
+    expect(reviewerUserMsg).toContain('## Live Git Diff Snapshot')
+    expect(reviewerUserMsg).toContain('### Unified Diff')
+    expect(reviewerUserMsg).toContain('## Executor Verification Evidence')
+    expect(reviewerUserMsg).toContain('123')
+
+    // rerun preserves promptTemplateId
+    stepNum = 0
+    const reRun = engine.rerun(settled.id)
+    expect(reRun.promptTemplateId).toBe('strict-audit')
+    await engine.waitForRun(reRun.id)
   })
 })

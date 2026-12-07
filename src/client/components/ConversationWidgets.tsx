@@ -47,8 +47,14 @@ export function TurnAttributionStrip({
   const turnRec = report.turns.find(tr => tr.turn === turn)
   if (!turnRec || turnRec.steps.length === 0) return null
 
-  const roleShort = (role: string) =>
-    role === 'planner' ? 'P' : role === 'executor' ? 'E' : 'R'
+  const roleShort = (step: { role: string; phase: string }) =>
+    step.phase === 'final_review'
+      ? 'P✓'
+      : step.role === 'planner'
+        ? 'P'
+        : step.role === 'executor'
+          ? 'E'
+          : 'R'
 
   return (
     <div className="dsh-orch-turn-strip">
@@ -61,7 +67,7 @@ export function TurnAttributionStrip({
         <Fragment key={step.id}>
           {idx > 0 && <span style={{ opacity: 0.45 }}>→</span>}
           <span className="dsh-orch-turn-strip-pill">
-            <strong>{roleShort(step.role)}</strong>
+            <strong>{roleShort(step)}</strong>
             <span>{step.model}</span>
             <span style={{ opacity: 0.65 }}>{formatTokens(step.totalTokens)}</span>
           </span>
@@ -523,7 +529,12 @@ export function SessionSidebarPanel({
                     }}
                   >
                     <span>
-                      <strong>R{step.round} · {t(`role.${step.role}`)}</strong>
+                      <strong>
+                        R{step.round} ·{' '}
+                        {step.phase === 'final_review'
+                          ? t('stage.finalReviewBadge')
+                          : t(`role.${step.role}`)}
+                      </strong>
                       {' · '}
                       <span style={{ fontFamily: 'var(--orch-mono)' }}>
                         {step.provider}/{step.model}

@@ -1,4 +1,4 @@
-import { ORCHESTRATOR_PROVIDER_ID } from '../shared/defaults.js'
+import { isFollowPlannerRef, ORCHESTRATOR_PROVIDER_ID } from '../shared/defaults.js'
 import type {
   CatalogModel,
   CatalogProvider,
@@ -114,7 +114,16 @@ export class ModelCatalogService {
   /**
    * Format a short display label for a role's configured model selection.
    */
-  formatSelectionLabel(selection: ModelSelectionRef): string {
+  formatSelectionLabel(
+    selection: ModelSelectionRef,
+    plannerSelection?: ModelSelectionRef,
+  ): string {
+    if (isFollowPlannerRef(selection)) {
+      if (plannerSelection && !isFollowPlannerRef(plannerSelection)) {
+        return `同规划(${this.formatSelectionLabel(plannerSelection)})`
+      }
+      return '跟随规划模型'
+    }
     if (!selection.followDefault) {
       return selection.reasoningEffort
         ? `${selection.model} (${selection.reasoningEffort})`
@@ -300,12 +309,19 @@ export class ModelCatalogService {
   async resolveRoleRoute(
     selection: ModelSelectionRef,
     signal?: AbortSignal,
+    plannerSelection?: ModelSelectionRef,
   ): Promise<ResolvedModelRoute> {
+    const effective = isFollowPlannerRef(selection)
+      ? plannerSelection && !isFollowPlannerRef(plannerSelection)
+        ? plannerSelection
+        : ({ followDefault: true } as const)
+      : selection
+
     let provider: string | undefined
     let model: string | undefined
     let requestedEffort: string | undefined
 
-    if (selection.followDefault) {
+    if (effective.followDefault) {
       const def = this.getDefaultSelection()
       if (def) {
         provider = def.provider
@@ -321,9 +337,9 @@ export class ModelCatalogService {
         }
       }
     } else {
-      provider = selection.provider
-      model = selection.model
-      requestedEffort = selection.reasoningEffort
+      provider = effective.provider
+      model = effective.model
+      requestedEffort = effective.reasoningEffort
     }
 
     if (!provider || !model) {
@@ -357,7 +373,7 @@ export class ModelCatalogService {
         safeEffort = requestedEffort
       }
     } else if (requestedEffort && !modelInfo) {
-      safeEffort = selection.followDefault ? undefined : requestedEffort
+      safeEffort = effective.followDefault ? undefined : requestedEffort
     }
 
     return {

@@ -171,12 +171,15 @@ export class UsageLedgerStore {
     score?: number,
   ): UsageLedgerEntry | undefined {
     let target: UsageLedgerEntry | undefined
+    const isReviewPhaseEntry = (candidate: UsageLedgerEntry): boolean =>
+      candidate.role === 'reviewer' || candidate.phase === 'final_review'
+
     for (let i = this.entries.length - 1; i >= 0; i -= 1) {
       const candidate = this.entries[i]
       if (
         candidate.sessionId === sessionId &&
         candidate.turn === turn &&
-        candidate.role === 'reviewer' &&
+        isReviewPhaseEntry(candidate) &&
         candidate.round === round
       ) {
         target = candidate
@@ -189,7 +192,7 @@ export class UsageLedgerStore {
         if (
           candidate.sessionId === sessionId &&
           candidate.turn === turn &&
-          candidate.role === 'reviewer'
+          isReviewPhaseEntry(candidate)
         ) {
           target = candidate
           break

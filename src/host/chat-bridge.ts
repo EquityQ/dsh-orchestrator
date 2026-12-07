@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import {
   getModelsForMode,
+  isFollowPlannerRef,
   ORCHESTRATOR_MODEL_THREE_LAYER,
   ORCHESTRATOR_MODEL_TWO_LAYER,
   ORCHESTRATOR_PROVIDER_ID,
+  resolveEffectiveRoleSelection,
 } from '../shared/defaults.js'
 import {
   resolveEffectiveRolePrompt,
@@ -20,6 +22,8 @@ import type {
   SessionOverrideState,
   SessionUsageReport,
   StageRole,
+  ThreeLayerReviewPolicy,
+  TwoLayerFinalReviewMode,
 } from '../shared/types.js'
 import type { ModelCatalogService, ResolvedModelRoute } from './catalog.js'
 import type {
@@ -36,10 +40,11 @@ import type {
   DshModelInfo,
   DshToolPreExecuteExec,
 } from './dsh-types.js'
+import { captureGitDiffSnapshot, compactMessagesForReview } from './review-context.js'
 import type { OrchestratorStore } from './store.js'
 import { UsageLedgerStore } from './usage-ledger.js'
 
-export type ChatPhase = 'planning' | 'executing' | 'reviewing' | 'done'
+export type ChatPhase = 'planning' | 'executing' | 'final_review' | 'reviewing' | 'done'
 
 export interface ChatSessionState {
   sessionId: string
@@ -50,10 +55,20 @@ export interface ChatSessionState {
   maxReviewRounds: number
   planText?: string
   turnPromptPreview?: string
+  lastHumanMessageId?: string
   activeRole?: StageRole
   activeProvider?: string
   activeModel?: string
   handoffCount: number
+  modifiedFiles: Set<string>
+  replanCount: number
+  finalReviewCount: number
+  finalReviewReason?: string
+  reviewSkipped: boolean
+  reviewSkipReason?: string
+  reviewNudgeCount: number
+  lastReviewDiffSnapshot?: string
+  reasoningEffort?: string
   lastVerdict?: ReviewVerdict
   updatedAt: number
 }
@@ -87,6 +102,81 @@ const REVIEWING_ALWAYS_DENIED_TOOLS = new Set([
 ])
 
 const REVIEWING_COMMAND_TOOLS = new Set(['bash', 'pwsh', 'terminal_open'])
+
+const MUTATING_FILE_TOOLS = new Set([
+  'write',
+  'edit',
+  'apply_patch',
+  'str_replace_editor',
+  'write_file',
+  'edit_file',
+  'delete_file',
+  'delete',
+])
+
+function extractModifiedPathFromArgs(
+  toolName: string,
+  rawArgs: unknown,
+  seq: number,
+): string {
+  let obj: Record<string, unknown> | undefined
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    obj = rawArgs as Record<string, unknown>
+  } else if (typeof rawArgs === 'string') {
+    try {
+      const parsed = JSON.parse(rawArgs)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>
+      }
+    } catch {
+      // Ignore malformed arguments.
+    }
+  }
+  const candidate =
+    (typeof obj?.path === 'string' && obj.path.trim()) ||
+    (typeof obj?.file_path === 'string' && obj.file_path.trim()) ||
+    (typeof obj?.target_file === 'string' && obj.target_file.trim()) ||
+    (typeof obj?.filename === 'string' && obj.filename.trim())
+  if (candidate) {
+    return candidate.replace(/\\/g, '/')
+  }
+  return `tool:${toolName}:${seq}`
+}
+
+function resolveEffectiveTwoLayerReview(
+  settings: OrchestratorSettings,
+  effort?: string,
+): TwoLayerFinalReviewMode {
+  const configured = settings.options.twoLayerFinalReview
+  if (configured !== 'auto') return configured
+  if (effort === 'fast') return 'off'
+  if (effort === 'thorough') return 'always'
+  return 'auto'
+}
+
+function resolveEffectiveThreeLayerPolicy(
+  settings: OrchestratorSettings,
+  effort?: string,
+): ThreeLayerReviewPolicy {
+  if (effort === 'thorough') return 'always'
+  return settings.options.threeLayerReviewPolicy
+}
+
+function resolveAgentWorkspaceCwd(ctx: DshContext, agent?: DshAgentLike): string | undefined {
+  if (agent?.session) {
+    try {
+      const wd = ctx.get('workingDirectory')
+      const resolved = wd?.get?.(agent.session)
+      if (typeof resolved === 'string' && resolved.trim()) return resolved.trim()
+    } catch {
+      // Optional service.
+    }
+    if (typeof agent.session.header?.cwd === 'string' && agent.session.header.cwd.trim()) {
+      return agent.session.header.cwd.trim()
+    }
+  }
+  return undefined
+}
 
 function boundSummary(text: string): string {
   return text.length <= 120 ? text : `${text.slice(0, 119)}…`
@@ -209,7 +299,13 @@ export function prepareForwardedMessages(
 export function inferPhaseFromMessages(
   messages: readonly DshLlmMessage[],
   mode: OrchestrationMode,
-): { phase: ChatPhase; round: number; planText?: string } {
+): {
+  phase: ChatPhase
+  round: number
+  planText?: string
+  reviewSkipped?: boolean
+  finalReviewed?: boolean
+} {
   let startIdx = 0
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (isHumanUserMessage(messages[i])) {
@@ -221,6 +317,8 @@ export function inferPhaseFromMessages(
   let phase: ChatPhase = 'planning'
   let round = 1
   let planText: string | undefined
+  let reviewSkipped = false
+  let finalReviewed = false
   const toolNamesByCallId = new Map<string, string>()
 
   for (let i = startIdx; i < messages.length; i += 1) {
@@ -251,7 +349,18 @@ export function inferPhaseFromMessages(
         phase = 'executing'
       } else if (toolName === 'orchestrator_request_replan') {
         phase = 'planning'
-      } else if (toolName === 'orchestrator_submit_review' && mode === 'three-layer') {
+      } else if (toolName === 'orchestrator_request_final_review') {
+        phase = 'final_review'
+        finalReviewed = true
+      } else if (toolName === 'orchestrator_complete_without_review') {
+        const text = msg.content.map(c => c.text).join('\n')
+        if (text.includes('reviewing') || text.includes('Guardrail')) {
+          phase = 'reviewing'
+        } else {
+          phase = 'done'
+          reviewSkipped = true
+        }
+      } else if (toolName === 'orchestrator_submit_review') {
         const text = msg.content.map(c => c.text).join('\n')
         if (text.includes('REQUEST_CHANGES')) {
           round += 1
@@ -261,26 +370,45 @@ export function inferPhaseFromMessages(
           phase = 'planning'
         } else {
           phase = 'done'
+          if (mode === 'two-layer') finalReviewed = true
         }
       }
       continue
     }
 
-    if (msg.role === 'user' && msg.source.kind === HANDOFF_SOURCE_KIND && mode === 'three-layer') {
+    if (msg.role === 'user' && msg.source.kind === HANDOFF_SOURCE_KIND) {
       const text = msg.content.map(c => c.text).join('\n')
-      if (text.includes('orchestrator_submit_review')) {
+      if (text.includes('[Orchestrator Reminder]')) continue
+      if (text.includes('Final Spot-Check')) {
+        phase = 'final_review'
+        finalReviewed = true
+      } else if (mode === 'three-layer' && text.includes('orchestrator_submit_review')) {
         phase = 'reviewing'
       }
     }
   }
 
-  return { phase, round, ...(planText ? { planText } : {}) }
+  return {
+    phase,
+    round,
+    ...(planText ? { planText } : {}),
+    ...(reviewSkipped ? { reviewSkipped: true } : {}),
+    ...(finalReviewed ? { finalReviewed: true } : {}),
+  }
 }
 
-export function resolveTargetRole(phase: ChatPhase, mode: OrchestrationMode): StageRole {
-  if (phase === 'planning') return 'planner'
+export function resolveTargetRole(
+  phase: ChatPhase,
+  mode: OrchestrationMode,
+  opts?: { reviewSkipped?: boolean; finalReviewed?: boolean },
+): StageRole {
+  if (phase === 'planning' || phase === 'final_review') return 'planner'
   if (phase === 'executing') return 'executor'
-  return mode === 'three-layer' ? 'reviewer' : 'executor'
+  if (phase === 'reviewing') return 'reviewer'
+  if (opts?.reviewSkipped) return 'executor'
+  if (mode === 'three-layer') return 'reviewer'
+  if (opts?.finalReviewed) return 'planner'
+  return 'executor'
 }
 
 function buildPhaseProtocolPrompt(params: {
@@ -293,7 +421,9 @@ function buildPhaseProtocolPrompt(params: {
   executorLabel: string
   plannerLabel: string
   reviewerLabel: string
+  reasoningEffort?: string
   planText?: string
+  finalReviewReason?: string
   overrideTemplateId?: string
   sessionExtraInstruction?: string
 }): string {
@@ -325,10 +455,28 @@ function buildPhaseProtocolPrompt(params: {
     const replanRule = settings.options.allowReplan
       ? '- Only if a core assumption fails or an unmade architectural decision blocks progress, call `orchestrator_request_replan({ reason })` to return to Layer 1.'
       : ''
-    const reviewNote =
-      mode === 'three-layer'
-        ? `When you finish implementing and verifying, Layer 3 Reviewer (${params.reviewerLabel}) will automatically audit your work (Round ${round}/${maxRounds}).`
-        : 'Deliver a clear final summary of changes and verified outputs once done.'
+    const effectiveTwoLayer = resolveEffectiveTwoLayerReview(settings, params.reasoningEffort)
+    const effectiveThreeLayer = resolveEffectiveThreeLayerPolicy(settings, params.reasoningEffort)
+
+    let reviewNote = 'Deliver a clear final summary of changes and verified outputs once done.'
+    if (mode === 'two-layer') {
+      if (effectiveTwoLayer === 'auto') {
+        reviewNote = [
+          '- Self-check your deliverables against the approved plan before concluding.',
+          '  - If the changes are localized and verified clean, deliver the final summary directly.',
+          `  - If the task involved multi-file/critical logic, workarounds, or incomplete verification, call \`orchestrator_request_final_review({ reason })\` so Layer 1 Planner (${params.plannerLabel}) performs a read-only final spot-check.`,
+        ].join('\n')
+      } else if (effectiveTwoLayer === 'always') {
+        reviewNote = `When you finish implementing and verifying, Layer 1 Planner (${params.plannerLabel}) will automatically perform a read-only final spot-check.`
+      }
+    } else {
+      const adaptiveHint =
+        effectiveThreeLayer === 'adaptive' && round === 1
+          ? `\n- Only if this change is genuinely trivial, localized (<3 files), and fully verified (e.g. typo/copy/1-line fix) where independent audit adds no value, call \`orchestrator_complete_without_review({ reason, verification_summary })\` to fast-track delivery.`
+          : ''
+      reviewNote = `When you finish implementing and verifying, Layer 3 Reviewer (${params.reviewerLabel}) will automatically audit your work (Round ${round}/${maxRounds}).${adaptiveHint}`
+    }
+
     return [
       '<orchestrator_phase role="executor">',
       templatePrompt,
@@ -338,6 +486,29 @@ function buildPhaseProtocolPrompt(params: {
       '- All workspace tools are unlocked. Follow the approved plan cleanly and run real verification checks.',
       replanRule,
       reviewNote,
+      '</orchestrator_phase>',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
+  if (phase === 'final_review') {
+    const cmdPolicy = settings.options.reviewerCanRunCommands
+      ? 'Read-only inspection tools and verification commands (tests/typecheck/lint) are allowed. File edits are blocked.'
+      : 'Only read-only file/git inspection tools are allowed in Final Spot-Check. Do NOT modify files.'
+    return [
+      '<orchestrator_phase role="planner_final_review">',
+      templatePrompt,
+      '',
+      `You are currently in the READ-ONLY FINAL SPOT-CHECK PHASE (Round ${round}).`,
+      cmdPolicy,
+      params.finalReviewReason ? `Spot-Check Trigger: ${params.finalReviewReason}` : '',
+      params.planText ? `Your approved plan:\n${params.planText}` : '',
+      '- Spot-check modified files and verification outputs against your plan.',
+      '- Finish this spot-check by calling `orchestrator_submit_review({ verdict, score, summary, findings, revision_instructions })`.',
+      '  - `APPROVE`: deliverables satisfy the plan with no critical/major gaps.',
+      '  - `REQUEST_CHANGES`: concrete issues for Executor to fix.',
+      '  - `NEEDS_REPLAN`: strategy needs revision.',
       '</orchestrator_phase>',
     ]
       .filter(Boolean)
@@ -558,17 +729,26 @@ export class ChatOrchestratorBridge {
           ) {
             const mode = resolveMode(payload.modelSelection.model)
             const settings = this.store.getSettings()
-            const hasHumanPrompt = Boolean(payload.messages?.some(isHumanUserMessage))
+            const msgs = payload.messages ?? []
+            let latestHuman: DshLlmMessage | undefined
+            for (let i = msgs.length - 1; i >= 0; i -= 1) {
+              if (isHumanUserMessage(msgs[i])) {
+                latestHuman = msgs[i]
+                break
+              }
+            }
             const existing = this.sessionStates.get(payload.agent.session.id)
             const turn = payload.turn ?? existing?.turn ?? 1
-            const preview = extractPromptPreview(payload.messages ?? [])
+            const preview = extractPromptPreview(msgs)
+            const isNewHumanTurn =
+              latestHuman?.id !== undefined && latestHuman.id !== existing?.lastHumanMessageId
 
             if (
               !existing ||
-              payload.step === 1 ||
-              hasHumanPrompt ||
               existing.mode !== mode ||
-              existing.turn !== turn
+              existing.turn !== turn ||
+              isNewHumanTurn ||
+              (payload.step === 1 && (existing.phase === 'done' || !existing.lastHumanMessageId))
             ) {
               const created: ChatSessionState = {
                 sessionId: payload.agent.session.id,
@@ -580,18 +760,32 @@ export class ChatOrchestratorBridge {
                   mode === 'two-layer'
                     ? 1
                     : computeMaxReviewRounds(settings, payload.modelSelection.reasoningEffort),
+                ...(latestHuman?.id ? { lastHumanMessageId: latestHuman.id } : {}),
+                ...(payload.modelSelection.reasoningEffort
+                  ? { reasoningEffort: payload.modelSelection.reasoningEffort }
+                  : {}),
                 ...(preview
                   ? { turnPromptPreview: preview }
                   : existing?.turn === turn && existing?.turnPromptPreview
                     ? { turnPromptPreview: existing.turnPromptPreview }
                     : {}),
                 handoffCount: 0,
+                modifiedFiles: new Set<string>(),
+                replanCount: 0,
+                finalReviewCount: 0,
+                reviewSkipped: false,
+                reviewNudgeCount: 0,
                 updatedAt: Date.now(),
               }
               this.sessionStates.set(payload.agent.session.id, created)
               this.emitPhase(created)
-            } else if (preview && !existing.turnPromptPreview) {
-              existing.turnPromptPreview = preview
+            } else {
+              if (preview && !existing.turnPromptPreview) {
+                existing.turnPromptPreview = preview
+              }
+              if (payload.modelSelection.reasoningEffort) {
+                existing.reasoningEffort = payload.modelSelection.reasoningEffort
+              }
             }
           }
           return runNext()
@@ -619,7 +813,16 @@ export class ChatOrchestratorBridge {
             }
           }
 
-          if (state.phase === 'reviewing') {
+          if (state.phase === 'executing' && MUTATING_FILE_TOOLS.has(exec.name)) {
+            const touched = extractModifiedPathFromArgs(
+              exec.name,
+              exec.arguments,
+              state.modifiedFiles.size + 1,
+            )
+            state.modifiedFiles.add(touched)
+          }
+
+          if (state.phase === 'reviewing' || state.phase === 'final_review') {
             const settings = this.store.getSettings()
             if (
               REVIEWING_ALWAYS_DENIED_TOOLS.has(exec.name) ||
@@ -627,7 +830,7 @@ export class ChatOrchestratorBridge {
             ) {
               return {
                 kind: 'deny',
-                reason: `Tool "${exec.name}" is not permitted during Orchestrator Independent Review phase. Inspect files read-only and call "orchestrator_submit_review".`,
+                reason: `Tool "${exec.name}" is not permitted during Orchestrator ${state.phase === 'final_review' ? 'Final Spot-Check' : 'Independent Review'} phase. Inspect files read-only and call "orchestrator_submit_review".`,
               }
             }
           }
@@ -648,45 +851,172 @@ export class ChatOrchestratorBridge {
         const sel = agent.model?.current()
         if (!sel || sel.provider !== ORCHESTRATOR_PROVIDER_ID) return
         const mode = resolveMode(sel.model)
-        if (mode !== 'three-layer') return
-
         const state = this.sessionStates.get(agent.session.id)
         if (!state) return
-        if (state.phase !== 'executing') return
-        if (state.round > state.maxReviewRounds) return
-        if (state.handoffCount >= MAX_HANDOFFS_PER_TURN) return
 
-        state.phase = 'reviewing'
-        state.handoffCount += 1
-        state.updatedAt = Date.now()
-        this.emitPhase(state)
+        const settleDone = () => {
+          if (state.phase !== 'done') {
+            state.phase = 'done'
+            state.updatedAt = Date.now()
+            this.emitPhase(state)
+          }
+        }
+
+        if (state.phase === 'planning') {
+          // Pure Q&A answered directly without calling exit_plan_mode: settle to done cleanly.
+          settleDone()
+          return
+        }
+
+        if (state.phase === 'done') {
+          return
+        }
 
         const settings = this.store.getSettings()
         const modeModels = getModelsForMode(settings, mode)
-        const reviewerLabel = this.catalog.formatSelectionLabel(modeModels.reviewer)
-        const summary = boundSummary(
-          `执行完成 → 独立审查 (第 ${state.round}/${state.maxReviewRounds} 轮 · ${reviewerLabel})`,
-        )
 
-        agent.inject?.({
-          id: randomUUID(),
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: [
-                `[Orchestrator Handoff] Layer 2 Executor has finished Round ${state.round}/${state.maxReviewRounds}.`,
-                `Now Layer 3 Reviewer (${reviewerLabel}) takes over in independent audit mode.`,
-                'Inspect the actual modified files and verification evidence, then call `orchestrator_submit_review` with your verdict (`APPROVE`, `REQUEST_CHANGES`, or `NEEDS_REPLAN`).',
-              ].join('\n'),
+        if (state.phase === 'executing') {
+          if (mode === 'two-layer') {
+            const effectiveTwoLayer = resolveEffectiveTwoLayerReview(
+              settings,
+              state.reasoningEffort ?? sel.reasoningEffort,
+            )
+            if (
+              effectiveTwoLayer === 'always' &&
+              state.finalReviewCount < 1 &&
+              state.handoffCount < MAX_HANDOFFS_PER_TURN
+            ) {
+              const diffSnapshot =
+                settings.options.reviewContextMode === 'diff-first'
+                  ? await captureGitDiffSnapshot(resolveAgentWorkspaceCwd(this.ctx, agent), {
+                      signal: payload.signal,
+                      modifiedFiles: [...state.modifiedFiles],
+                    })
+                  : undefined
+              if (payload.signal?.aborted) return
+
+              state.phase = 'final_review'
+              state.finalReviewCount += 1
+              state.finalReviewReason = 'always-enabled'
+              state.handoffCount += 1
+              state.reviewNudgeCount = 0
+              state.lastReviewDiffSnapshot = diffSnapshot
+              state.updatedAt = Date.now()
+              this.emitPhase(state)
+
+              const plannerLabel = this.catalog.formatSelectionLabel(modeModels.planner)
+              const summary = boundSummary(
+                `执行完成 → 规划终审 (第 ${state.round} 轮 · ${plannerLabel})`,
+              )
+
+              agent.inject?.({
+                id: randomUUID(),
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: [
+                      `[Orchestrator Handoff] 2-Layer Executor has finished Round ${state.round}.`,
+                      `Now Layer 1 Planner (${plannerLabel}) takes over in Final Spot-Check mode.`,
+                      diffSnapshot ? `\nLive Git Diff Snapshot:\n${diffSnapshot}\n` : '',
+                      'Spot-check the modified files and verification evidence against the approved plan, then call `orchestrator_submit_review` with your verdict (`APPROVE`, `REQUEST_CHANGES`, or `NEEDS_REPLAN`).',
+                    ]
+                      .filter(Boolean)
+                      .join('\n'),
+                  },
+                ],
+                source: {
+                  kind: HANDOFF_SOURCE_KIND,
+                  form: 'notice',
+                  summary,
+                },
+              })
+              return
+            }
+
+            settleDone()
+            return
+          }
+
+          // Three-layer executing -> automatic handoff to Layer 3 Reviewer
+          if (state.round > state.maxReviewRounds || state.handoffCount >= MAX_HANDOFFS_PER_TURN) {
+            settleDone()
+            return
+          }
+
+          const diffSnapshot =
+            settings.options.reviewContextMode === 'diff-first'
+              ? await captureGitDiffSnapshot(resolveAgentWorkspaceCwd(this.ctx, agent), {
+                  signal: payload.signal,
+                  modifiedFiles: [...state.modifiedFiles],
+                })
+              : undefined
+          if (payload.signal?.aborted) return
+
+          state.phase = 'reviewing'
+          state.handoffCount += 1
+          state.reviewNudgeCount = 0
+          state.lastReviewDiffSnapshot = diffSnapshot
+          state.updatedAt = Date.now()
+          this.emitPhase(state)
+
+          const reviewerLabel = this.catalog.formatSelectionLabel(
+            modeModels.reviewer,
+            modeModels.planner,
+          )
+          const summary = boundSummary(
+            `执行完成 → 独立审查 (第 ${state.round}/${state.maxReviewRounds} 轮 · ${reviewerLabel})`,
+          )
+
+          agent.inject?.({
+            id: randomUUID(),
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: [
+                  `[Orchestrator Handoff] Layer 2 Executor has finished Round ${state.round}/${state.maxReviewRounds}.`,
+                  `Now Layer 3 Reviewer (${reviewerLabel}) takes over in independent audit mode.`,
+                  diffSnapshot ? `\nLive Git Diff Snapshot:\n${diffSnapshot}\n` : '',
+                  'Inspect the actual modified files and verification evidence, then call `orchestrator_submit_review` with your verdict (`APPROVE`, `REQUEST_CHANGES`, or `NEEDS_REPLAN`).',
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
+              },
+            ],
+            source: {
+              kind: HANDOFF_SOURCE_KIND,
+              form: 'notice',
+              summary,
             },
-          ],
-          source: {
-            kind: HANDOFF_SOURCE_KIND,
-            form: 'notice',
-            summary,
-          },
-        })
+          })
+          return
+        }
+
+        // state.phase === 'reviewing' || state.phase === 'final_review'
+        if (state.reviewNudgeCount < 1 && state.handoffCount < MAX_HANDOFFS_PER_TURN) {
+          state.reviewNudgeCount += 1
+          state.handoffCount += 1
+          state.updatedAt = Date.now()
+          agent.inject?.({
+            id: randomUUID(),
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: '[Orchestrator Reminder] Please finalize this review by calling `orchestrator_submit_review` with your structured verdict (`APPROVE`, `REQUEST_CHANGES`, or `NEEDS_REPLAN`).',
+              },
+            ],
+            source: {
+              kind: HANDOFF_SOURCE_KIND,
+              form: 'notice',
+              summary: boundSummary('请调用 orchestrator_submit_review 提交最终审查结论'),
+            },
+          })
+          return
+        }
+
+        settleDone()
       })
 
       const offSessionDisposed = this.ctx.on('session/disposed', (rawSession: unknown) => {
@@ -927,6 +1257,7 @@ export class ChatOrchestratorBridge {
                   const state = this.sessionStates.get(sessionId)
                   if (state) {
                     state.phase = 'planning'
+                    state.replanCount += 1
                     state.handoffCount += 1
                     state.updatedAt = Date.now()
                     this.emitPhase(state)
@@ -946,6 +1277,299 @@ export class ChatOrchestratorBridge {
             },
           ),
         'dsh-orchestrator: tool orchestrator_request_replan',
+      )
+
+      childCtx.effect(
+        () =>
+          tools.register(
+            {
+              name: 'orchestrator_request_final_review',
+              description:
+                'In 2-layer mode, hand off completed deliverables to Layer 1 Planner for a read-only final spot-check before concluding.',
+              parameters: {
+                type: 'object',
+                properties: {
+                  reason: {
+                    type: 'string',
+                    description: 'Concise reason why final spot-check is requested.',
+                  },
+                  verification_summary: {
+                    type: 'string',
+                    description: 'Brief summary of verification checks already run.',
+                  },
+                },
+                required: ['reason'],
+                additionalProperties: false,
+              },
+              output: {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    phase: { type: 'string' },
+                    plannerModel: { type: 'string' },
+                    reason: { type: 'string' },
+                    diffSnapshot: { type: 'string' },
+                  },
+                  required: ['phase', 'plannerModel', 'reason'],
+                },
+                render(_args, value) {
+                  const res = value as {
+                    plannerModel: string
+                    reason: string
+                    diffSnapshot?: string
+                  }
+                  return [
+                    {
+                      type: 'text',
+                      text: [
+                        `Handed off to Layer 1 Planner (${res.plannerModel}) for Final Spot-Check: ${res.reason}`,
+                        res.diffSnapshot ? `\n${res.diffSnapshot}` : '',
+                        '\nSpot-check deliverables against your plan and finish with `orchestrator_submit_review`.',
+                      ]
+                        .filter(Boolean)
+                        .join('\n'),
+                    },
+                  ]
+                },
+              },
+              presentCall(args) {
+                const a = args as { reason?: string }
+                return {
+                  card: 'generic',
+                  title: 'Request Planner Final Spot-Check',
+                  kind: 'other',
+                  content: [{ type: 'text', text: a.reason ?? '' }],
+                }
+              },
+              execute: async (rawArgs, exec) => {
+                const args = (rawArgs ?? {}) as { reason?: string }
+                const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+                if (!reason) {
+                  throw new Error('orchestrator_request_final_review requires a non-empty "reason"')
+                }
+
+                const settings = this.store.getSettings()
+                const agent = exec?.agent
+                const sel = agent?.model?.current()
+                const mode = sel ? resolveMode(sel.model) : settings.defaultMode
+                const modeModels = getModelsForMode(settings, mode)
+                const sessionId = agent?.session?.id
+                const state = sessionId ? this.sessionStates.get(sessionId) : undefined
+
+                const diffSnapshot =
+                  settings.options.reviewContextMode === 'diff-first'
+                    ? await captureGitDiffSnapshot(resolveAgentWorkspaceCwd(this.ctx, agent), {
+                        signal: exec?.signal,
+                        modifiedFiles: state ? [...state.modifiedFiles] : undefined,
+                      })
+                    : undefined
+
+                if (state) {
+                  state.phase = 'final_review'
+                  state.finalReviewCount += 1
+                  state.finalReviewReason = reason
+                  state.handoffCount += 1
+                  state.reviewNudgeCount = 0
+                  state.lastReviewDiffSnapshot = diffSnapshot
+                  state.updatedAt = Date.now()
+                  this.emitPhase(state)
+                }
+
+                return {
+                  phase: 'final_review',
+                  plannerModel: this.catalog.formatSelectionLabel(modeModels.planner),
+                  reason,
+                  ...(diffSnapshot ? { diffSnapshot } : {}),
+                }
+              },
+            },
+            {
+              when: ctx => {
+                if (!isOrchestratorInPhase(ctx, 'executing')) return false
+                const sel = ctx.modelSelection ?? ctx.agent?.model?.current()
+                if (!sel || resolveMode(sel.model) !== 'two-layer') return false
+                const settings = this.store.getSettings()
+                const sid = ctx.agent?.session?.id
+                const st = sid ? this.sessionStates.get(sid) : undefined
+                const effective = resolveEffectiveTwoLayerReview(
+                  settings,
+                  st?.reasoningEffort ?? sel.reasoningEffort,
+                )
+                if (effective === 'off') return false
+                if (st && (st.finalReviewCount >= 1 || st.handoffCount >= MAX_HANDOFFS_PER_TURN)) {
+                  return false
+                }
+                return true
+              },
+            },
+          ),
+        'dsh-orchestrator: tool orchestrator_request_final_review',
+      )
+
+      childCtx.effect(
+        () =>
+          tools.register(
+            {
+              name: 'orchestrator_complete_without_review',
+              description:
+                'In 3-layer adaptive mode, fast-track completion without invoking Layer 3 Reviewer for genuinely trivial, localized (<3 files), fully verified edits.',
+              parameters: {
+                type: 'object',
+                properties: {
+                  reason: {
+                    type: 'string',
+                    description: 'Concise rationale why independent review is unnecessary.',
+                  },
+                  verification_summary: {
+                    type: 'string',
+                    description: 'Concrete check output confirming the edit.',
+                  },
+                },
+                required: ['reason'],
+                additionalProperties: false,
+              },
+              output: {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    phase: { type: 'string' },
+                    fastTracked: { type: 'boolean' },
+                    reviewerModel: { type: 'string' },
+                    reason: { type: 'string' },
+                    diffSnapshot: { type: 'string' },
+                  },
+                  required: ['phase', 'fastTracked', 'reason'],
+                },
+                render(_args, value) {
+                  const res = value as {
+                    fastTracked: boolean
+                    reviewerModel?: string
+                    reason: string
+                    diffSnapshot?: string
+                  }
+                  if (res.fastTracked) {
+                    return [
+                      {
+                        type: 'text',
+                        text: `Fast-track approved (${res.reason}). Deliver the concise final summary to the user now without switching to Reviewer.`,
+                      },
+                    ]
+                  }
+                  return [
+                    {
+                      type: 'text',
+                      text: [
+                        `Guardrail activated (${res.reason}) — handing off to Layer 3 Reviewer (${res.reviewerModel ?? 'Reviewer'}) for mandatory independent audit.`,
+                        res.diffSnapshot ? `\n${res.diffSnapshot}` : '',
+                        '\nInspect the changes and call `orchestrator_submit_review`.',
+                      ]
+                        .filter(Boolean)
+                        .join('\n'),
+                    },
+                  ]
+                },
+              },
+              presentCall(args) {
+                const a = args as { reason?: string }
+                return {
+                  card: 'generic',
+                  title: 'Fast-Track Completion Request',
+                  kind: 'other',
+                  content: [{ type: 'text', text: a.reason ?? '' }],
+                }
+              },
+              execute: async (rawArgs, exec) => {
+                const args = (rawArgs ?? {}) as { reason?: string }
+                const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
+                if (!reason) {
+                  throw new Error(
+                    'orchestrator_complete_without_review requires a non-empty "reason"',
+                  )
+                }
+
+                const settings = this.store.getSettings()
+                const agent = exec?.agent
+                const sel = agent?.model?.current()
+                const mode = sel ? resolveMode(sel.model) : 'three-layer'
+                const modeModels = getModelsForMode(settings, mode)
+                const sessionId = agent?.session?.id
+                const state = sessionId ? this.sessionStates.get(sessionId) : undefined
+
+                const guardrailBlocked = Boolean(
+                  state &&
+                    (state.modifiedFiles.size >= 3 || state.replanCount > 0 || state.round > 1),
+                )
+
+                if (guardrailBlocked) {
+                  const diffSnapshot =
+                    settings.options.reviewContextMode === 'diff-first'
+                      ? await captureGitDiffSnapshot(resolveAgentWorkspaceCwd(this.ctx, agent), {
+                          signal: exec?.signal,
+                          modifiedFiles: state ? [...state.modifiedFiles] : undefined,
+                        })
+                      : undefined
+
+                  if (state) {
+                    state.phase = 'reviewing'
+                    state.handoffCount += 1
+                    state.reviewNudgeCount = 0
+                    state.lastReviewDiffSnapshot = diffSnapshot
+                    state.updatedAt = Date.now()
+                    this.emitPhase(state)
+                  }
+
+                  const reviewerLabel = this.catalog.formatSelectionLabel(
+                    modeModels.reviewer,
+                    modeModels.planner,
+                  )
+                  return {
+                    phase: 'reviewing',
+                    fastTracked: false,
+                    reviewerModel: reviewerLabel,
+                    reason:
+                      state && state.modifiedFiles.size >= 3
+                        ? `Guardrail: ${state.modifiedFiles.size} files modified (>=3)`
+                        : 'Guardrail: prior replan or iteration requires Layer 3 audit',
+                    ...(diffSnapshot ? { diffSnapshot } : {}),
+                  }
+                }
+
+                if (state) {
+                  state.phase = 'done'
+                  state.reviewSkipped = true
+                  state.reviewSkipReason = reason
+                  state.handoffCount += 1
+                  state.updatedAt = Date.now()
+                  this.emitPhase(state)
+                }
+
+                return {
+                  phase: 'done',
+                  fastTracked: true,
+                  reason,
+                }
+              },
+            },
+            {
+              when: ctx => {
+                if (!isOrchestratorInPhase(ctx, 'executing', true)) return false
+                const sid = ctx.agent?.session?.id
+                const st = sid ? this.sessionStates.get(sid) : undefined
+                if (st && (st.round > 1 || st.handoffCount >= MAX_HANDOFFS_PER_TURN)) {
+                  return false
+                }
+                const sel = ctx.modelSelection ?? ctx.agent?.model?.current()
+                const settings = this.store.getSettings()
+                return (
+                  resolveEffectiveThreeLayerPolicy(
+                    settings,
+                    st?.reasoningEffort ?? sel?.reasoningEffort,
+                  ) === 'adaptive'
+                )
+              },
+            },
+          ),
+        'dsh-orchestrator: tool orchestrator_complete_without_review',
       )
 
       childCtx.effect(
@@ -1076,13 +1700,15 @@ export class ChatOrchestratorBridge {
                 const state = sessionId ? this.sessionStates.get(sessionId) : undefined
 
                 const reviewedRound = state?.round ?? 1
+                const isFinalSpotCheck = state?.phase === 'final_review'
                 let nextPhase: ChatPhase = 'done'
                 let round = reviewedRound
                 const maxReviewRounds = state?.maxReviewRounds ?? settings.options.maxReviewRounds
+                const roundLimit = isFinalSpotCheck ? 2 : maxReviewRounds
 
                 if (
                   verdict !== 'APPROVE' &&
-                  round < maxReviewRounds &&
+                  round < roundLimit &&
                   (state?.handoffCount ?? 0) < MAX_HANDOFFS_PER_TURN
                 ) {
                   if (verdict === 'NEEDS_REPLAN' && settings.options.allowReplan) {
@@ -1099,6 +1725,7 @@ export class ChatOrchestratorBridge {
                   state.round = round
                   state.lastVerdict = verdict
                   state.handoffCount += 1
+                  state.reviewNudgeCount = 0
                   state.updatedAt = Date.now()
                   this.emitPhase(state)
                 }
@@ -1125,7 +1752,11 @@ export class ChatOrchestratorBridge {
                 }
               },
             },
-            { when: ctx => isOrchestratorInPhase(ctx, 'reviewing', true) },
+            {
+              when: ctx =>
+                isOrchestratorInPhase(ctx, 'reviewing', true) ||
+                isOrchestratorInPhase(ctx, 'final_review', false),
+            },
           ),
         'dsh-orchestrator: tool orchestrator_submit_review',
       )
@@ -1181,7 +1812,10 @@ export class ChatOrchestratorBridge {
         name: 'Orchestrator · 思考 + 执行 + 审查',
         plannerLabel: this.catalog.formatSelectionLabel(threeModels.planner),
         executorLabel: this.catalog.formatSelectionLabel(threeModels.executor),
-        reviewerLabel: this.catalog.formatSelectionLabel(threeModels.reviewer),
+        reviewerLabel: this.catalog.formatSelectionLabel(
+          threeModels.reviewer,
+          threeModels.planner,
+        ),
       },
     ]
   }
@@ -1214,7 +1848,13 @@ export class ChatOrchestratorBridge {
       mode === 'two-layer' ? ['planner', 'executor'] : ['planner', 'executor', 'reviewer']
 
     const routes = await Promise.allSettled(
-      roles.map(r => this.catalog.resolveRoleRoute(modeModels[r])),
+      roles.map(r =>
+        this.catalog.resolveRoleRoute(
+          resolveEffectiveRoleSelection(modeModels, r),
+          undefined,
+          modeModels.planner,
+        ),
+      ),
     )
     const windows = routes
       .filter((r): r is PromiseFulfilledResult<ResolvedModelRoute> => r.status === 'fulfilled')
@@ -1277,10 +1917,18 @@ export class ChatOrchestratorBridge {
       sessionState?.maxReviewRounds ??
       (mode === 'two-layer' ? 1 : computeMaxReviewRounds(settings, options.reasoningEffort))
     const planText = sessionState?.planText ?? fallback?.planText
-    const role = resolveTargetRole(phase, mode)
+    const reviewSkipped = sessionState?.reviewSkipped ?? fallback?.reviewSkipped ?? false
+    const finalReviewed = sessionState
+      ? sessionState.finalReviewCount > 0
+      : fallback?.finalReviewed ?? false
+    const role = resolveTargetRole(phase, mode, { reviewSkipped, finalReviewed })
 
-    const roleSelection = modeModels[role]
-    const route = await this.catalog.resolveRoleRoute(roleSelection, options.signal)
+    const effectiveSelection = resolveEffectiveRoleSelection(modeModels, role)
+    const route = await this.catalog.resolveRoleRoute(
+      effectiveSelection,
+      options.signal,
+      modeModels.planner,
+    )
     if (route.provider === ORCHESTRATOR_PROVIDER_ID) {
       throw new Error('Orchestrator cannot recursively invoke itself.')
     }
@@ -1288,7 +1936,9 @@ export class ChatOrchestratorBridge {
     let targetEffort = route.reasoningEffort
     if (
       options.reasoningEffort === 'thorough' &&
-      (roleSelection.followDefault || !roleSelection.reasoningEffort) &&
+      (isFollowPlannerRef(effectiveSelection) ||
+        effectiveSelection.followDefault ||
+        !effectiveSelection.reasoningEffort) &&
       route.modelInfo?.reasoning?.efforts?.length
     ) {
       const efforts = route.modelInfo.reasoning.efforts
@@ -1315,8 +1965,10 @@ export class ChatOrchestratorBridge {
       role,
       plannerLabel: this.catalog.formatSelectionLabel(modeModels.planner),
       executorLabel: this.catalog.formatSelectionLabel(modeModels.executor),
-      reviewerLabel: this.catalog.formatSelectionLabel(modeModels.reviewer),
+      reviewerLabel: this.catalog.formatSelectionLabel(modeModels.reviewer, modeModels.planner),
+      reasoningEffort: options.reasoningEffort,
       planText,
+      finalReviewReason: sessionState?.finalReviewReason,
       ...(sessionOverride?.promptTemplateId
         ? { overrideTemplateId: sessionOverride.promptTemplateId }
         : {}),
@@ -1330,8 +1982,20 @@ export class ChatOrchestratorBridge {
       ? `${options.system}\n\n${phaseProtocolPrompt}`
       : options.system
 
+    const sourceMessages =
+      (phase === 'reviewing' || phase === 'final_review') &&
+      settings.options.reviewContextMode === 'diff-first'
+        ? compactMessagesForReview(options.messages, {
+            planText,
+            modifiedFiles: sessionState ? [...sessionState.modifiedFiles] : undefined,
+            reviewReason: sessionState?.finalReviewReason,
+            diffSnapshot: sessionState?.lastReviewDiffSnapshot,
+            handoffSourceKind: HANDOFF_SOURCE_KIND,
+          })
+        : options.messages
+
     const forwardedMessages = prepareForwardedMessages(
-      options.messages,
+      sourceMessages,
       route.provider,
       route.model,
       phaseProtocolPrompt,

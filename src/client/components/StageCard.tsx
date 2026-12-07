@@ -292,6 +292,11 @@ export function StageCard({ stage, t }: StageCardProps) {
             <RoleIcon size={13} />
           </span>
           <span style={{ fontWeight: 600, fontSize: 13.5 }}>{t(`role.${stage.role}`)}</span>
+          {stage.stageKind === 'final_review' && (
+            <span className="dsh-orch-badge" data-tone="brand">
+              {t('stage.finalReviewBadge')}
+            </span>
+          )}
           <span className="dsh-orch-badge">{t('stage.round', { round: stage.round })}</span>
           <span
             className="dsh-orch-badge"

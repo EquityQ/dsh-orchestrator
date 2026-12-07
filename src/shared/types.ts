@@ -4,8 +4,10 @@ export type StageRole = 'planner' | 'executor' | 'reviewer'
 
 export type ModelSelectionRef =
   | { followDefault: true }
+  | { followDefault: false; followPlanner: true }
   | {
       followDefault: false
+      followPlanner?: false
       provider: string
       model: string
       reasoningEffort?: string
@@ -56,6 +58,12 @@ export interface ModelCatalogSnapshot {
   totalModels: number
 }
 
+export type TwoLayerFinalReviewMode = 'auto' | 'always' | 'off'
+
+export type ThreeLayerReviewPolicy = 'adaptive' | 'always'
+
+export type ReviewContextMode = 'diff-first' | 'full'
+
 export interface OrchestratorOptions {
   maxReviewRounds: number
   requirePlanApproval: boolean
@@ -63,6 +71,9 @@ export interface OrchestratorOptions {
   allowReplan: boolean
   workspaceToolsEnabled: boolean
   reviewerCanRunCommands: boolean
+  twoLayerFinalReview: TwoLayerFinalReviewMode
+  threeLayerReviewPolicy: ThreeLayerReviewPolicy
+  reviewContextMode: ReviewContextMode
   maxStepsPerStage: number
   commandTimeoutMs: number
 }
@@ -192,6 +203,7 @@ export interface StageRecord {
   id: string
   round: number
   role: StageRole
+  stageKind?: 'plan' | 'execute' | 'review' | 'final_review'
   status: StageStatus
   provider: string
   model: string
@@ -242,6 +254,7 @@ export interface RunRecord {
   modifiedFiles: string[]
   finalSummary?: string
   finalVerdict?: ReviewVerdict
+  reviewSkippedReason?: string
   pendingGate?: PendingGate
   totalUsage: TokenUsage
   createdAt: number

@@ -16,25 +16,63 @@ const ROLE_ICON: Record<StageRole, typeof BrainIcon> = {
 }
 
 export function PipelineStepper({ run, onJumpToStage, t }: PipelineStepperProps) {
-  const expectedRoles: StageRole[] =
-    run.mode === 'two-layer' ? ['planner', 'executor'] : ['planner', 'executor', 'reviewer']
-
-  const latestByRole = new Map<StageRole, StageRecord>()
-  for (const s of run.stages) {
-    latestByRole.set(s.role, s)
+  type StepNode = {
+    key: string
+    role: StageRole
+    label: string
+    stage?: StageRecord
   }
+
+  let initialPlanner: StageRecord | undefined
+  let latestExecutor: StageRecord | undefined
+  let latestReviewer: StageRecord | undefined
+  let latestFinalCheck: StageRecord | undefined
+
+  for (const s of run.stages) {
+    if (s.stageKind === 'final_review') {
+      latestFinalCheck = s
+    } else if (s.role === 'planner') {
+      initialPlanner = s
+    } else if (s.role === 'executor') {
+      latestExecutor = s
+    } else if (s.role === 'reviewer') {
+      latestReviewer = s
+    }
+  }
+
+  const nodes: StepNode[] =
+    run.mode === 'two-layer'
+      ? [
+          { key: 'planner', role: 'planner', label: t('role.planner'), stage: initialPlanner },
+          { key: 'executor', role: 'executor', label: t('role.executor'), stage: latestExecutor },
+          ...(latestFinalCheck
+            ? [
+                {
+                  key: 'final_review',
+                  role: 'reviewer' as StageRole,
+                  label: t('stage.finalReviewBadge'),
+                  stage: latestFinalCheck,
+                },
+              ]
+            : []),
+        ]
+      : [
+          { key: 'planner', role: 'planner', label: t('role.planner'), stage: initialPlanner },
+          { key: 'executor', role: 'executor', label: t('role.executor'), stage: latestExecutor },
+          { key: 'reviewer', role: 'reviewer', label: t('role.reviewer'), stage: latestReviewer },
+        ]
 
   return (
     <div className="dsh-orch-stepper">
-      {expectedRoles.map((role, idx) => {
-        const stage = latestByRole.get(role)
-        const Icon = ROLE_ICON[role]
+      {nodes.map((node, idx) => {
+        const stage = node.stage
+        const Icon = ROLE_ICON[node.role]
         const status = stage?.status ?? 'pending'
         const isRunning = status === 'running'
         const isDone = status === 'completed'
 
         return (
-          <Fragment key={role}>
+          <Fragment key={node.key}>
             {idx > 0 && <span className="dsh-orch-step-arrow">→</span>}
             <button
               type="button"
@@ -44,10 +82,14 @@ export function PipelineStepper({ run, onJumpToStage, t }: PipelineStepperProps)
               disabled={!stage}
               style={{ opacity: stage ? 1 : 0.62 }}
             >
-              <span className="dsh-orch-role-dot" data-role={role} style={{ width: 20, height: 20 }}>
+              <span
+                className="dsh-orch-role-dot"
+                data-role={node.role}
+                style={{ width: 20, height: 20 }}
+              >
                 <Icon size={12} />
               </span>
-              <span style={{ fontWeight: 550 }}>{t(`role.${role}`)}</span>
+              <span style={{ fontWeight: 550 }}>{node.label}</span>
               {isRunning && <span className="dsh-orch-pulse-dot" />}
               {isDone && (
                 <CheckCircleIcon size={13} style={{ color: 'var(--orch-success)' }} />

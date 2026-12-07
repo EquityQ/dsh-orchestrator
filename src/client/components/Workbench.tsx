@@ -531,6 +531,15 @@ export function Workbench({ t, localeActive = 'zh' }: WorkbenchProps) {
                       {t(`verdict.${selectedRun.finalVerdict}`)}
                     </span>
                   )}
+                  {selectedRun.reviewSkippedReason && (
+                    <span
+                      className="dsh-orch-badge"
+                      data-tone="success"
+                      title={selectedRun.reviewSkippedReason}
+                    >
+                      {t('stage.fastTrackedBadge')}
+                    </span>
+                  )}
                   <span className="dsh-orch-badge" style={{ fontFamily: 'var(--orch-mono)' }}>
                     {t('deliverable.totalTokens', { tokens: selectedRun.totalUsage.totalTokens })}
                   </span>
@@ -695,6 +704,15 @@ export function Workbench({ t, localeActive = 'zh' }: WorkbenchProps) {
                       data-tone={selectedRun.finalVerdict === 'APPROVE' ? 'success' : 'warn'}
                     >
                       {t(`verdict.${selectedRun.finalVerdict}`)}
+                    </span>
+                  )}
+                  {selectedRun.reviewSkippedReason && (
+                    <span
+                      className="dsh-orch-badge"
+                      data-tone="success"
+                      title={selectedRun.reviewSkippedReason}
+                    >
+                      {t('stage.fastTrackedBadge')} · {selectedRun.reviewSkippedReason}
                     </span>
                   )}
                 </div>

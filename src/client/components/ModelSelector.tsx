@@ -1,3 +1,4 @@
+import { type ConcreteOrDefaultModelRef, isFollowPlannerRef } from '../../shared/defaults.js'
 import type {
   CatalogModel,
   ModelCatalogSnapshot,
@@ -10,6 +11,7 @@ import { BrainIcon, ShieldCheckIcon, ZapIcon } from '../icons.js'
 interface ModelSelectorProps {
   role: StageRole
   value: ModelSelectionRef
+  plannerValue?: ModelSelectionRef
   catalog: ModelCatalogSnapshot
   onChange: (next: ModelSelectionRef) => void
   t: TranslateFn
@@ -42,23 +44,56 @@ const ROLE_ICON: Record<StageRole, typeof BrainIcon> = {
   reviewer: ShieldCheckIcon,
 }
 
-export function ModelSelector({ role, value, catalog, onChange, t }: ModelSelectorProps) {
+export function ModelSelector({
+  role,
+  value,
+  plannerValue,
+  catalog,
+  onChange,
+  t,
+}: ModelSelectorProps) {
   const Icon = ROLE_ICON[role]
-  const selectValue = value.followDefault ? '__DEFAULT__' : `${value.provider}::${value.model}`
+  const followsPlanner = role === 'reviewer' && isFollowPlannerRef(value)
+  const effectiveRef: ConcreteOrDefaultModelRef = followsPlanner
+    ? plannerValue && !isFollowPlannerRef(plannerValue)
+      ? plannerValue
+      : { followDefault: true }
+    : isFollowPlannerRef(value)
+      ? { followDefault: true }
+      : value
 
-  const resolvedModel: CatalogModel | undefined = value.followDefault
+  const selectValue = followsPlanner
+    ? '__PLANNER__'
+    : effectiveRef.followDefault
+      ? '__DEFAULT__'
+      : `${effectiveRef.provider}::${effectiveRef.model}`
+
+  const resolvedModel: CatalogModel | undefined = effectiveRef.followDefault
     ? findCatalogModel(
         catalog,
         catalog.defaultSelection?.provider,
         catalog.defaultSelection?.model,
       )
-    : findCatalogModel(catalog, value.provider, value.model)
+    : findCatalogModel(catalog, effectiveRef.provider, effectiveRef.model)
 
   const defaultLabel = catalog.defaultSelection
     ? `${t('model.followDefault')} (${catalog.defaultSelection.model})`
     : t('model.followDefault')
 
+  const plannerTargetLabel =
+    plannerValue && !isFollowPlannerRef(plannerValue)
+      ? plannerValue.followDefault
+        ? catalog.defaultSelection?.model ?? t('model.defaultTag')
+        : plannerValue.model
+      : catalog.defaultSelection?.model ?? t('model.defaultTag')
+
+  const followPlannerLabel = `${t('model.followPlanner')} · ${plannerTargetLabel}`
+
   const handleSelectChange = (raw: string) => {
+    if (raw === '__PLANNER__' && role === 'reviewer') {
+      onChange({ followDefault: false, followPlanner: true })
+      return
+    }
     if (raw === '__DEFAULT__') {
       onChange({ followDefault: true })
       return
@@ -106,6 +141,7 @@ export function ModelSelector({ role, value, catalog, onChange, t }: ModelSelect
         onChange={e => handleSelectChange(e.target.value)}
         aria-label={t(`role.${role}`)}
       >
+        {role === 'reviewer' && <option value="__PLANNER__">{followPlannerLabel}</option>}
         <option value="__DEFAULT__">{defaultLabel}</option>
         {catalog.providers.map(provider =>
           provider.models.length > 0 ? (
@@ -121,44 +157,51 @@ export function ModelSelector({ role, value, catalog, onChange, t }: ModelSelect
         )}
       </select>
 
-      {!value.followDefault && efforts.length > 0 && (
-        <div className="dsh-orch-effort-row">
-          <span style={{ fontSize: 11, color: 'var(--orch-text-3)', marginRight: 2 }}>
-            {t('model.effort')}:
-          </span>
-          <button
-            type="button"
-            className="dsh-orch-pill-btn"
-            data-active={!value.reasoningEffort}
-            onClick={() =>
-              onChange({
-                followDefault: false,
-                provider: value.provider,
-                model: value.model,
-              })
-            }
-          >
-            {t('model.effortAuto')}
-          </button>
-          {efforts.map(effort => (
+      {followsPlanner ? (
+        <div style={{ fontSize: 11, color: 'var(--orch-text-3)', lineHeight: 1.4 }}>
+          {t('model.followPlannerHint')}
+        </div>
+      ) : (
+        !effectiveRef.followDefault &&
+        efforts.length > 0 && (
+          <div className="dsh-orch-effort-row">
+            <span style={{ fontSize: 11, color: 'var(--orch-text-3)', marginRight: 2 }}>
+              {t('model.effort')}:
+            </span>
             <button
-              key={effort.id}
               type="button"
               className="dsh-orch-pill-btn"
-              data-active={value.reasoningEffort === effort.id}
+              data-active={!effectiveRef.reasoningEffort}
               onClick={() =>
                 onChange({
                   followDefault: false,
-                  provider: value.provider,
-                  model: value.model,
-                  reasoningEffort: effort.id,
+                  provider: effectiveRef.provider,
+                  model: effectiveRef.model,
                 })
               }
             >
-              {effort.name || effort.id}
+              {t('model.effortAuto')}
             </button>
-          ))}
-        </div>
+            {efforts.map(effort => (
+              <button
+                key={effort.id}
+                type="button"
+                className="dsh-orch-pill-btn"
+                data-active={effectiveRef.reasoningEffort === effort.id}
+                onClick={() =>
+                  onChange({
+                    followDefault: false,
+                    provider: effectiveRef.provider,
+                    model: effectiveRef.model,
+                    reasoningEffort: effort.id,
+                  })
+                }
+              >
+                {effort.name || effort.id}
+              </button>
+            ))}
+          </div>
+        )
       )}
     </div>
   )

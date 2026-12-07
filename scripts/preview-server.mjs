@@ -127,8 +127,9 @@ function makeMockLlm() {
     async *stream(opts) {
       const sys = opts.messages.find(m => m.role === 'system')?.content?.[0]?.text || ''
       const user = opts.messages.find(m => m.role === 'user')?.content?.[0]?.text || ''
-      const isPlanner = sys.includes('Layer 1: Planner')
-      const isReviewer = sys.includes('Layer 3: Reviewer')
+      const isFinalCheck = sys.includes('Final Spot-Check')
+      const isPlanner = !isFinalCheck && sys.includes('Layer 1: Planner')
+      const isReviewer = isFinalCheck || sys.includes('Layer 3: Reviewer')
       const isRound2 = user.includes('Round 2') || user.includes('Revision Request')
 
       yield { type: 'block-start', index: 0, blockType: 'reasoning' }

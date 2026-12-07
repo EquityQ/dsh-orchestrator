@@ -5,7 +5,10 @@ import type {
   ModelSelectionRef,
   OrchestrationMode,
   OrchestratorSettings,
+  ReviewContextMode,
   StageRole,
+  ThreeLayerReviewPolicy,
+  TwoLayerFinalReviewMode,
 } from '../../shared/types.js'
 import { fetchBootstrap, fetchCatalog, saveSettings } from '../api.js'
 import type { TranslateFn } from '../i18n.js'
@@ -33,6 +36,9 @@ export function SettingsPanel({
   const [draft, setDraft] = useState<OrchestratorSettings>(
     initialBootstrap?.settings ?? structuredClone(DEFAULT_SETTINGS),
   )
+  const [savedSnapshot, setSavedSnapshot] = useState<OrchestratorSettings>(
+    initialBootstrap?.settings ?? structuredClone(DEFAULT_SETTINGS),
+  )
   const [saving, setSaving] = useState(false)
   const [savedFlag, setSavedFlag] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -47,6 +53,7 @@ export function SettingsPanel({
       .then(snap => {
         setBootstrap(snap)
         setDraft(snap.settings)
+        setSavedSnapshot(snap.settings)
       })
       .catch(err => setError(err instanceof Error ? err.message : String(err)))
   }, [initialBootstrap])
@@ -72,6 +79,7 @@ export function SettingsPanel({
       }
       const saved = await saveSettings(synced)
       setDraft(saved)
+      setSavedSnapshot(saved)
       setSavedFlag(true)
       setTimeout(() => setSavedFlag(false), 1800)
       onSaved?.(saved)
@@ -168,7 +176,12 @@ export function SettingsPanel({
           <h2 className="dsh-orch-h1" style={{ fontSize: 18 }}>{t('settings.title')}</h2>
           <p className="dsh-orch-subtitle">{t('settings.subtitle')}</p>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {JSON.stringify(draft) !== JSON.stringify(savedSnapshot) && (
+            <span className="dsh-orch-badge" data-tone="warn">
+              {t('settings.unsaved')}
+            </span>
+          )}
           <button
             type="button"
             className="dsh-orch-btn"
@@ -263,6 +276,7 @@ export function SettingsPanel({
               key={`${modelTab}:${role}`}
               role={role}
               value={tabModels[role]}
+              plannerValue={role === 'reviewer' ? tabModels.planner : undefined}
               catalog={bootstrap.catalog}
               onChange={next => updateTabRole(role, next)}
               t={t}
@@ -308,6 +322,73 @@ export function SettingsPanel({
                 <option key={n} value={n}>{n}</option>
               ))}
             </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5 }}>
+            <span>{t('opt.twoLayerFinalReview')}</span>
+            <select
+              className="dsh-orch-select"
+              value={draft.options.twoLayerFinalReview}
+              onChange={e =>
+                setDraft(d => ({
+                  ...d,
+                  options: {
+                    ...d.options,
+                    twoLayerFinalReview: e.target.value as TwoLayerFinalReviewMode,
+                  },
+                }))
+              }
+            >
+              <option value="auto">{t('opt.twoLayerReview.auto')}</option>
+              <option value="always">{t('opt.twoLayerReview.always')}</option>
+              <option value="off">{t('opt.twoLayerReview.off')}</option>
+            </select>
+            <span style={{ fontSize: 11, color: 'var(--orch-text-3)', lineHeight: 1.35 }}>
+              {t('opt.twoLayerFinalReviewHint')}
+            </span>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5 }}>
+            <span>{t('opt.threeLayerReviewPolicy')}</span>
+            <select
+              className="dsh-orch-select"
+              value={draft.options.threeLayerReviewPolicy}
+              onChange={e =>
+                setDraft(d => ({
+                  ...d,
+                  options: {
+                    ...d.options,
+                    threeLayerReviewPolicy: e.target.value as ThreeLayerReviewPolicy,
+                  },
+                }))
+              }
+            >
+              <option value="adaptive">{t('opt.threeLayerReview.adaptive')}</option>
+              <option value="always">{t('opt.threeLayerReview.always')}</option>
+            </select>
+            <span style={{ fontSize: 11, color: 'var(--orch-text-3)', lineHeight: 1.35 }}>
+              {t('opt.threeLayerReviewPolicyHint')}
+            </span>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 12.5 }}>
+            <span>{t('opt.reviewContextMode')}</span>
+            <select
+              className="dsh-orch-select"
+              value={draft.options.reviewContextMode}
+              onChange={e =>
+                setDraft(d => ({
+                  ...d,
+                  options: {
+                    ...d.options,
+                    reviewContextMode: e.target.value as ReviewContextMode,
+                  },
+                }))
+              }
+            >
+              <option value="diff-first">{t('opt.reviewContext.diffFirst')}</option>
+              <option value="full">{t('opt.reviewContext.full')}</option>
+            </select>
+            <span style={{ fontSize: 11, color: 'var(--orch-text-3)', lineHeight: 1.35 }}>
+              {t('opt.reviewContextModeHint')}
+            </span>
           </label>
         </div>
 
