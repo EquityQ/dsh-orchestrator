@@ -1,6 +1,6 @@
 node_modules/
-lib/
-client/
-coverage/
+/lib/
+/client/
+/coverage/
 .DS_Store
 Thumbs.db
