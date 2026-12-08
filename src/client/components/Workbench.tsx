@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { isActiveRunStatus, summarizeRun } from '../../shared/defaults.js'
+import { computeActualTotalTokens, isActiveRunStatus, summarizeRun } from '../../shared/defaults.js'
 import type {
   BootstrapSnapshot,
   GateResolutionAction,
@@ -37,7 +37,7 @@ import { PipelineStepper } from './PipelineStepper.js'
 import { SettingsPanel } from './SettingsPanel.js'
 import { StageCard } from './StageCard.js'
 import { TaskComposer } from './TaskComposer.js'
-import { UsageDashboard } from './UsageDashboard.js'
+import { buildTokenBreakdownTooltip, formatTokens, UsageDashboard } from './UsageDashboard.js'
 
 interface WorkbenchProps {
   t: TranslateFn
@@ -540,8 +540,14 @@ export function Workbench({ t, localeActive = 'zh' }: WorkbenchProps) {
                       {t('stage.fastTrackedBadge')}
                     </span>
                   )}
-                  <span className="dsh-orch-badge" style={{ fontFamily: 'var(--orch-mono)' }}>
-                    {t('deliverable.totalTokens', { tokens: selectedRun.totalUsage.totalTokens })}
+                  <span
+                    className="dsh-orch-badge"
+                    style={{ fontFamily: 'var(--orch-mono)' }}
+                    title={buildTokenBreakdownTooltip(t, selectedRun.totalUsage)}
+                  >
+                    {t('deliverable.totalTokens', {
+                      tokens: formatTokens(computeActualTotalTokens(selectedRun.totalUsage)),
+                    })}
                   </span>
                 </div>
                 <h1 className="dsh-orch-h1" style={{ fontSize: 19 }}>{selectedRun.title}</h1>

@@ -14,6 +14,7 @@ import {
   DEFAULT_SETTINGS,
   isActiveRunStatus,
   normalizeSettings,
+  normalizeTokenUsage,
   summarizeRun,
 } from '../shared/defaults.js'
 import type { OrchestratorSettings, RunRecord, RunSummary } from '../shared/types.js'
@@ -82,6 +83,12 @@ export class OrchestratorStore {
         if (!parsed || typeof parsed.id !== 'string' || typeof parsed.prompt !== 'string') {
           continue
         }
+        if (Array.isArray(parsed.stages)) {
+          for (const stage of parsed.stages) {
+            stage.usage = normalizeTokenUsage(stage.usage)
+          }
+        }
+        parsed.totalUsage = normalizeTokenUsage(parsed.totalUsage)
         // Any run that was active when the host died is now interrupted
         if (isActiveRunStatus(parsed.status)) {
           parsed.status = 'interrupted'

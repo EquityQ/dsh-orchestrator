@@ -1,6 +1,8 @@
 import { useState } from 'react'
+import { computeActualTotalTokens } from '../../shared/defaults.js'
 import type { ParsedPlan, ParsedReview, StageRecord, ToolCallRecord } from '../../shared/types.js'
 import type { TranslateFn } from '../i18n.js'
+import { buildTokenBreakdownTooltip, formatTokens } from './UsageDashboard.js'
 import {
   AlertCircleIcon,
   BrainIcon,
@@ -284,6 +286,9 @@ export function StageCard({ stage, t }: StageCardProps) {
           ? 'error'
           : 'warn'
 
+  const actualTotal = computeActualTotalTokens(stage.usage)
+  const cacheTotal = (stage.usage.cacheReadTokens || 0) + (stage.usage.cacheWriteTokens || 0)
+
   return (
     <article id={`orch-stage-${stage.id}`} className="dsh-orch-stage-card">
       <header className="dsh-orch-stage-head">
@@ -308,7 +313,16 @@ export function StageCard({ stage, t }: StageCardProps) {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--orch-text-3)', fontVariantNumeric: 'tabular-nums' }}>
-          {stage.usage.totalTokens > 0 && <span>{stage.usage.totalTokens} tok</span>}
+          {actualTotal > 0 && (
+            <span title={buildTokenBreakdownTooltip(t, stage.usage)}>
+              {formatTokens(actualTotal)} tok
+              {cacheTotal > 0 && (
+                <span style={{ opacity: 0.78, marginLeft: 4 }}>
+                  ({t('usage.cachedInline', { cache: formatTokens(cacheTotal) })})
+                </span>
+              )}
+            </span>
+          )}
           {stage.durationMs !== undefined && <span>{formatDuration(stage.durationMs)}</span>}
           <span className="dsh-orch-badge" data-tone={statusTone}>
             {stage.status === 'running' && <span className="dsh-orch-pulse-dot" />}

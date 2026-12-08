@@ -19,6 +19,7 @@ function makeEmptyReport(sessionId: string): SessionUsageReport {
       outputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
+      totalInputTokens: 0,
       totalTokens: 0,
       avgDurationMs: 0,
       cacheHitRate: 0,

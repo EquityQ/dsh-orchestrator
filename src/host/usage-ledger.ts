@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
+import { computeTotalInputTokens, normalizeTokenUsage } from '../shared/defaults.js'
 import { DEFAULT_PRICING_CONFIG, estimateTokenCost, roundCost } from '../shared/pricing.js'
 import type {
   OrchestrationMode,
@@ -66,6 +67,9 @@ function emptyRoleStats(): UsageRoleStats {
     calls: 0,
     inputTokens: 0,
     outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalInputTokens: 0,
     totalTokens: 0,
     avgDurationMs: 0,
     sharePct: 0,
@@ -120,7 +124,17 @@ export class UsageLedgerStore {
           typeof parsed.provider === 'string' &&
           typeof parsed.model === 'string'
         ) {
-          loaded.push(parsed)
+          const normalized = normalizeTokenUsage(parsed)
+          loaded.push({
+            ...parsed,
+            ...normalized,
+            durationMs: Math.max(
+              0,
+              typeof parsed.durationMs === 'number' && Number.isFinite(parsed.durationMs)
+                ? parsed.durationMs
+                : 0,
+            ),
+          })
         }
       } catch {
         // Ignore corrupted line.
@@ -138,17 +152,11 @@ export class UsageLedgerStore {
   }
 
   record(input: Omit<UsageLedgerEntry, 'id'> & { id?: string }): UsageLedgerEntry {
+    const normalized = normalizeTokenUsage(input)
     const entry: UsageLedgerEntry = {
       ...input,
       id: input.id ?? randomUUID(),
-      inputTokens: Math.max(0, input.inputTokens || 0),
-      outputTokens: Math.max(0, input.outputTokens || 0),
-      cacheReadTokens: Math.max(0, input.cacheReadTokens || 0),
-      cacheWriteTokens: Math.max(0, input.cacheWriteTokens || 0),
-      totalTokens: Math.max(
-        0,
-        input.totalTokens || (input.inputTokens || 0) + (input.outputTokens || 0),
-      ),
+      ...normalized,
       durationMs: Math.max(0, input.durationMs || 0),
     }
 
@@ -303,6 +311,7 @@ export class UsageLedgerStore {
         outputTokens: number
         cacheReadTokens: number
         cacheWriteTokens: number
+        totalInputTokens: number
         totalTokens: number
         durationMs: number
         estimatedCost: number
@@ -315,11 +324,51 @@ export class UsageLedgerStore {
 
     const roleAccum: Record<
       StageRole,
-      { calls: number; input: number; output: number; total: number; duration: number; estimatedCost: number }
+      {
+        calls: number
+        input: number
+        output: number
+        cacheRead: number
+        cacheWrite: number
+        totalInput: number
+        total: number
+        duration: number
+        estimatedCost: number
+      }
     > = {
-      planner: { calls: 0, input: 0, output: 0, total: 0, duration: 0, estimatedCost: 0 },
-      executor: { calls: 0, input: 0, output: 0, total: 0, duration: 0, estimatedCost: 0 },
-      reviewer: { calls: 0, input: 0, output: 0, total: 0, duration: 0, estimatedCost: 0 },
+      planner: {
+        calls: 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalInput: 0,
+        total: 0,
+        duration: 0,
+        estimatedCost: 0,
+      },
+      executor: {
+        calls: 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalInput: 0,
+        total: 0,
+        duration: 0,
+        estimatedCost: 0,
+      },
+      reviewer: {
+        calls: 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalInput: 0,
+        total: 0,
+        duration: 0,
+        estimatedCost: 0,
+      },
     }
 
     const modeTurnSets: Record<OrchestrationMode, Set<string>> = {
@@ -343,11 +392,14 @@ export class UsageLedgerStore {
     const turnMap = new Map<string, TurnAttributionRecord>()
 
     for (const entry of list) {
+      const u = normalizeTokenUsage(entry)
+      const entryTotalInput = computeTotalInputTokens(u)
       const costInfo = estimateTokenCost(
         {
-          inputTokens: entry.inputTokens,
-          outputTokens: entry.outputTokens,
-          cacheReadTokens: entry.cacheReadTokens,
+          inputTokens: u.inputTokens,
+          outputTokens: u.outputTokens,
+          cacheReadTokens: u.cacheReadTokens,
+          cacheWriteTokens: u.cacheWriteTokens,
         },
         entry.provider,
         entry.model,
@@ -360,11 +412,11 @@ export class UsageLedgerStore {
         unpricedCalls += 1
       }
 
-      inputTokens += entry.inputTokens
-      outputTokens += entry.outputTokens
-      cacheReadTokens += entry.cacheReadTokens
-      cacheWriteTokens += entry.cacheWriteTokens
-      totalTokens += entry.totalTokens
+      inputTokens += u.inputTokens
+      outputTokens += u.outputTokens
+      cacheReadTokens += u.cacheReadTokens
+      cacheWriteTokens += u.cacheWriteTokens
+      totalTokens += u.totalTokens
       totalDurationMs += entry.durationMs
 
       if (entry.sessionId) sessionSet.add(`s:${entry.sessionId}`)
@@ -382,6 +434,7 @@ export class UsageLedgerStore {
           outputTokens: 0,
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
+          totalInputTokens: 0,
           totalTokens: 0,
           durationMs: 0,
           estimatedCost: 0,
@@ -392,11 +445,12 @@ export class UsageLedgerStore {
         modelAccum.set(mKey, mAgg)
       }
       mAgg.calls += 1
-      mAgg.inputTokens += entry.inputTokens
-      mAgg.outputTokens += entry.outputTokens
-      mAgg.cacheReadTokens += entry.cacheReadTokens
-      mAgg.cacheWriteTokens += entry.cacheWriteTokens
-      mAgg.totalTokens += entry.totalTokens
+      mAgg.inputTokens += u.inputTokens
+      mAgg.outputTokens += u.outputTokens
+      mAgg.cacheReadTokens += u.cacheReadTokens
+      mAgg.cacheWriteTokens += u.cacheWriteTokens
+      mAgg.totalInputTokens += entryTotalInput
+      mAgg.totalTokens += u.totalTokens
       mAgg.durationMs += entry.durationMs
       if (costInfo.matched) {
         mAgg.costMatched = true
@@ -412,9 +466,12 @@ export class UsageLedgerStore {
       // Role stats
       const rAgg = roleAccum[entry.role]
       rAgg.calls += 1
-      rAgg.input += entry.inputTokens
-      rAgg.output += entry.outputTokens
-      rAgg.total += entry.totalTokens
+      rAgg.input += u.inputTokens
+      rAgg.output += u.outputTokens
+      rAgg.cacheRead += u.cacheReadTokens
+      rAgg.cacheWrite += u.cacheWriteTokens
+      rAgg.totalInput += entryTotalInput
+      rAgg.total += u.totalTokens
       rAgg.duration += entry.durationMs
       if (costInfo.matched) rAgg.estimatedCost += costInfo.cost
 
@@ -422,7 +479,7 @@ export class UsageLedgerStore {
       const tKey = turnKeyOf(entry)
       modeTurnSets[entry.mode].add(tKey)
       modeStats[entry.mode].calls += 1
-      modeStats[entry.mode].totalTokens += entry.totalTokens
+      modeStats[entry.mode].totalTokens += u.totalTokens
       if (costInfo.matched) modeStats[entry.mode].estimatedCost += costInfo.cost
 
       // Timeline bucket
@@ -440,16 +497,22 @@ export class UsageLedgerStore {
           calls: 0,
           inputTokens: 0,
           outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalInputTokens: 0,
           totalTokens: 0,
           byRole: { planner: 0, executor: 0, reviewer: 0 },
         }
         bucketMap.set(bucketKey, bucket)
       }
       bucket.calls += 1
-      bucket.inputTokens += entry.inputTokens
-      bucket.outputTokens += entry.outputTokens
-      bucket.totalTokens += entry.totalTokens
-      bucket.byRole[entry.role] += entry.totalTokens
+      bucket.inputTokens += u.inputTokens
+      bucket.outputTokens += u.outputTokens
+      bucket.cacheReadTokens += u.cacheReadTokens
+      bucket.cacheWriteTokens += u.cacheWriteTokens
+      bucket.totalInputTokens += entryTotalInput
+      bucket.totalTokens += u.totalTokens
+      bucket.byRole[entry.role] += u.totalTokens
 
       // Turn grouping
       let turnRec = turnMap.get(tKey)
@@ -467,6 +530,8 @@ export class UsageLedgerStore {
           inputTokens: 0,
           outputTokens: 0,
           cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          totalInputTokens: 0,
           totalDurationMs: 0,
           estimatedCost: 0,
           costCurrency: displayCurrency,
@@ -479,10 +544,12 @@ export class UsageLedgerStore {
       if (entry.turnPromptPreview && turnRec.promptPreview === '(untitled prompt)') {
         turnRec.promptPreview = entry.turnPromptPreview
       }
-      turnRec.totalTokens += entry.totalTokens
-      turnRec.inputTokens += entry.inputTokens
-      turnRec.outputTokens += entry.outputTokens
-      turnRec.cacheReadTokens += entry.cacheReadTokens
+      turnRec.totalTokens += u.totalTokens
+      turnRec.inputTokens += u.inputTokens
+      turnRec.outputTokens += u.outputTokens
+      turnRec.cacheReadTokens += u.cacheReadTokens
+      turnRec.cacheWriteTokens += u.cacheWriteTokens
+      turnRec.totalInputTokens += entryTotalInput
       turnRec.totalDurationMs += entry.durationMs
       if (costInfo.matched) {
         turnRec.pricedSteps += 1
@@ -497,10 +564,12 @@ export class UsageLedgerStore {
         provider: entry.provider,
         model: entry.model,
         ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
-        inputTokens: entry.inputTokens,
-        outputTokens: entry.outputTokens,
-        cacheReadTokens: entry.cacheReadTokens,
-        totalTokens: entry.totalTokens,
+        inputTokens: u.inputTokens,
+        outputTokens: u.outputTokens,
+        cacheReadTokens: u.cacheReadTokens,
+        cacheWriteTokens: u.cacheWriteTokens,
+        totalInputTokens: entryTotalInput,
+        totalTokens: u.totalTokens,
         durationMs: entry.durationMs,
         status: entry.status,
         ...(entry.verdict ? { verdict: entry.verdict } : {}),
@@ -544,7 +613,10 @@ export class UsageLedgerStore {
         outputTokens: m.outputTokens,
         cacheReadTokens: m.cacheReadTokens,
         cacheWriteTokens: m.cacheWriteTokens,
+        totalInputTokens: m.totalInputTokens,
         totalTokens: m.totalTokens,
+        cacheHitRate:
+          m.totalInputTokens > 0 ? Math.min(1, m.cacheReadTokens / m.totalInputTokens) : 0,
         avgDurationMs: m.calls > 0 ? Math.round(m.durationMs / m.calls) : 0,
         rolesUsed: [...m.roles],
         modesUsed: [...m.modes],
@@ -567,6 +639,9 @@ export class UsageLedgerStore {
         calls: r.calls,
         inputTokens: r.input,
         outputTokens: r.output,
+        cacheReadTokens: r.cacheRead,
+        cacheWriteTokens: r.cacheWrite,
+        totalInputTokens: r.totalInput,
         totalTokens: r.total,
         avgDurationMs: r.calls > 0 ? Math.round(r.duration / r.calls) : 0,
         sharePct: totalTokens > 0 ? Math.round((r.total / totalTokens) * 1000) / 10 : 0,
@@ -574,8 +649,8 @@ export class UsageLedgerStore {
       }
     }
 
-    const cacheDenom = inputTokens + cacheReadTokens
-    const cacheHitRate = cacheDenom > 0 ? Math.min(1, cacheReadTokens / cacheDenom) : 0
+    const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens
+    const cacheHitRate = totalInputTokens > 0 ? Math.min(1, cacheReadTokens / totalInputTokens) : 0
 
     return {
       range,
@@ -589,6 +664,7 @@ export class UsageLedgerStore {
         outputTokens,
         cacheReadTokens,
         cacheWriteTokens,
+        totalInputTokens,
         totalTokens,
         avgDurationMs: list.length > 0 ? Math.round(totalDurationMs / list.length) : 0,
         cacheHitRate,

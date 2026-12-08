@@ -7,7 +7,13 @@ import { ModelCatalogService } from '../src/host/catalog.js'
 import type { DshContext, DshLlmStreamChunk, DshLlmStreamOptions } from '../src/host/dsh-types.js'
 import { OrchestratorEngine } from '../src/host/engine.js'
 import { OrchestratorStore } from '../src/host/store.js'
-import { normalizeSettings } from '../src/shared/defaults.js'
+import {
+  addUsage,
+  createEmptyUsage,
+  normalizeSettings,
+  normalizeTokenUsage,
+  summarizeRun,
+} from '../src/shared/defaults.js'
 import type { OrchestratorSseEvent, RunRecord } from '../src/shared/types.js'
 
 const tempDirs: string[] = []
@@ -667,5 +673,113 @@ describe('OrchestratorEngine', () => {
     const reRun = engine.rerun(settled.id)
     expect(reRun.promptTemplateId).toBe('strict-audit')
     await engine.waitForRun(reRun.id)
+  })
+
+  it('normalizes token usage across addUsage and legacy RunRecords reloaded from OrchestratorStore', () => {
+    // 1. Omitted totalTokens includes cacheRead + cacheWrite
+    const acc1 = addUsage(createEmptyUsage(), {
+      inputTokens: 120,
+      outputTokens: 80,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 100,
+    })
+    expect(acc1).toEqual({
+      inputTokens: 120,
+      outputTokens: 80,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 100,
+      totalTokens: 700,
+    })
+
+    // 2. Reported totalTokens excluding cache is upgraded without losing non-cached components
+    const acc2 = addUsage(acc1, {
+      inputTokens: 50,
+      outputTokens: 30,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 0,
+      totalTokens: 80,
+    })
+    expect(acc2.totalTokens).toBe(700 + 280)
+
+    // 3. Authoritative totalTokens already including cache is NOT double-counted
+    const alreadyIncl = normalizeTokenUsage({
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 300,
+      cacheWriteTokens: 50,
+      totalTokens: 500,
+    })
+    expect(alreadyIncl.totalTokens).toBe(500)
+
+    // 4. Authoritative larger totalTokens (e.g., extra reasoning tokens) is preserved
+    const largerTotal = normalizeTokenUsage({
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 0,
+      totalTokens: 420,
+    })
+    expect(largerTotal.totalTokens).toBe(420)
+
+    // 5. Legacy RunRecord loaded from OrchestratorStore upgrades stage & run totalUsage
+    const dataDir = makeTempDir('orch-legacy-run-')
+    const store1 = new OrchestratorStore(dataDir)
+    const legacyRun: RunRecord = {
+      id: 'legacy-run-1',
+      title: 'Legacy run without cached totals',
+      prompt: 'Test legacy run',
+      mode: 'two-layer',
+      status: 'completed',
+      currentRound: 1,
+      maxReviewRounds: 1,
+      models: {
+        planner: { followDefault: true },
+        executor: { followDefault: true },
+        reviewer: { followDefault: true },
+      },
+      options: store1.getSettings().options,
+      stages: [
+        {
+          id: 'st-legacy-1',
+          round: 1,
+          role: 'planner',
+          status: 'completed',
+          provider: 'mock',
+          model: 'dfmodel',
+          startedAt: Date.now() - 2000,
+          finishedAt: Date.now() - 1000,
+          durationMs: 1000,
+          reasoningText: '',
+          outputText: 'Plan',
+          toolCalls: [],
+          usage: {
+            inputTokens: 200,
+            outputTokens: 100,
+            cacheReadTokens: 600,
+            cacheWriteTokens: 150,
+            totalTokens: 300,
+          },
+          stepsCount: 1,
+        },
+      ],
+      modifiedFiles: [],
+      totalUsage: {
+        inputTokens: 200,
+        outputTokens: 100,
+        cacheReadTokens: 600,
+        cacheWriteTokens: 150,
+        totalTokens: 300,
+      },
+      createdAt: Date.now() - 2000,
+      updatedAt: Date.now() - 1000,
+      finishedAt: Date.now() - 1000,
+    }
+    store1.saveRun(legacyRun)
+
+    const store2 = new OrchestratorStore(dataDir)
+    const loaded = store2.getRun('legacy-run-1')!
+    expect(loaded.stages[0].usage.totalTokens).toBe(1050)
+    expect(loaded.totalUsage.totalTokens).toBe(1050)
+    expect(summarizeRun(loaded).totalTokens).toBe(1050)
   })
 })

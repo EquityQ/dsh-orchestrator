@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -140,15 +140,16 @@ describe('UsageLedgerStore', () => {
       score: 70,
     })
 
-    // Today range -> hourly timeline + only the 3 calls from today
+    // Today range -> hourly timeline + only the 3 calls from today (cache included in totalTokens)
     const todayRep = store.queryAnalytics({ range: 'today' }, now)
     expect(todayRep.totals.calls).toBe(3)
-    expect(todayRep.totals.totalTokens).toBe(2550)
+    expect(todayRep.totals.totalInputTokens).toBe(2200)
+    expect(todayRep.totals.totalTokens).toBe(2950)
     expect(todayRep.totals.firstPassApprovalRate).toBe(1)
     expect(todayRep.totals.cacheHitRate).toBeCloseTo(400 / (1800 + 400), 4)
     expect(todayRep.timeline[0].bucket).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:00$/)
     expect(todayRep.byModel[0].model).toBe('gemini-4-neon')
-    expect(todayRep.byModel[0].totalTokens).toBe(1350)
+    expect(todayRep.byModel[0].totalTokens).toBe(1550)
 
     // 7d range -> daily timeline + 4 calls (excludes 15d old)
     const sevenRep = store.queryAnalytics({ range: '7d' }, now)
@@ -184,5 +185,114 @@ describe('UsageLedgerStore', () => {
     // Clear
     reloaded.clear()
     expect(reloaded.listEntries()).toHaveLength(0)
+  })
+
+  it('includes cacheReadTokens and cacheWriteTokens without double-counting, upgrades legacy JSONL, and preserves larger authoritative totals', () => {
+    const dir = makeTempDir()
+    const now = new Date('2026-12-07T16:00:00').getTime()
+
+    // Pre-populate disk with a legacy JSONL entry whose totalTokens omitted cache
+    const legacyEntry = {
+      id: 'legacy-1',
+      timestamp: now - 30_000,
+      source: 'chat',
+      mode: 'two-layer',
+      sessionId: 'sess-cache',
+      turn: 1,
+      turnPromptPreview: 'Legacy entry without cached total',
+      round: 1,
+      role: 'planner',
+      phase: 'planning',
+      provider: 'anthropic',
+      model: 'claude-sonnet',
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 800,
+      cacheWriteTokens: 200,
+      totalTokens: 150,
+      durationMs: 1100,
+      status: 'completed',
+    }
+    writeFileSync(path.join(dir, 'usage-ledger.jsonl'), `${JSON.stringify(legacyEntry)}\n`, 'utf8')
+
+    const store = new UsageLedgerStore(dir)
+    const entries = store.listEntries()
+    expect(entries).toHaveLength(1)
+    // Legacy record upgraded: 100 + 50 + 800 + 200 = 1150
+    expect(entries[0].totalTokens).toBe(1150)
+
+    // Entry where provider already included cache in totalTokens -> must NOT double-count
+    store.record({
+      timestamp: now - 20_000,
+      source: 'chat',
+      mode: 'two-layer',
+      sessionId: 'sess-cache',
+      turn: 1,
+      turnPromptPreview: 'Legacy entry without cached total',
+      round: 1,
+      role: 'executor',
+      phase: 'executing',
+      provider: 'google',
+      model: 'gemini-4-neon',
+      inputTokens: 200,
+      outputTokens: 100,
+      cacheReadTokens: 500,
+      cacheWriteTokens: 0,
+      totalTokens: 800,
+      durationMs: 900,
+      status: 'completed',
+    })
+
+    // Entry where provider reports larger authoritative totalTokens (e.g., extra reasoning tokens)
+    store.record({
+      timestamp: now - 10_000,
+      source: 'chat',
+      mode: 'two-layer',
+      sessionId: 'sess-cache',
+      turn: 2,
+      turnPromptPreview: 'Authoritative larger total',
+      round: 1,
+      role: 'planner',
+      phase: 'planning',
+      provider: 'google',
+      model: 'gemini-4-neon',
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 50,
+      totalTokens: 420,
+      durationMs: 700,
+      status: 'completed',
+    })
+
+    const rep = store.queryAnalytics({ range: 'all' }, now)
+    // Total: 1150 + 800 + 420 = 2370; Total Input = (100+800+200) + (200+500) + (100+100+50) = 2050
+    expect(rep.totals.totalTokens).toBe(2370)
+    expect(rep.totals.totalInputTokens).toBe(2050)
+    expect(rep.totals.cacheReadTokens).toBe(1400)
+    expect(rep.totals.cacheWriteTokens).toBe(250)
+    expect(rep.totals.cacheHitRate).toBeCloseTo(1400 / 2050, 5)
+
+    const anthropic = rep.byModel.find(m => m.provider === 'anthropic')!
+    expect(anthropic.totalInputTokens).toBe(1100)
+    expect(anthropic.totalTokens).toBe(1150)
+    expect(anthropic.cacheHitRate).toBeCloseTo(800 / 1100, 5)
+
+    expect(rep.byRole.planner.cacheReadTokens).toBe(900)
+    expect(rep.byRole.planner.cacheWriteTokens).toBe(250)
+    expect(rep.byRole.planner.totalInputTokens).toBe(1350)
+    expect(rep.byRole.planner.totalTokens).toBe(1570)
+    expect(rep.byMode['two-layer'].totalTokens).toBe(2370)
+    expect(rep.timeline[0].totalInputTokens).toBe(2050)
+    expect(rep.timeline[0].cacheReadTokens).toBe(1400)
+    expect(rep.timeline[0].cacheWriteTokens).toBe(250)
+
+    const sessRep = store.getSessionReport('sess-cache')
+    expect(sessRep.turns[0].totalInputTokens).toBe(1800)
+    expect(sessRep.turns[0].cacheWriteTokens).toBe(200)
+    expect(sessRep.turns[0].totalTokens).toBe(1950)
+    expect(sessRep.turns[0].steps[0].totalInputTokens).toBe(1100)
+    expect(sessRep.turns[0].steps[0].cacheWriteTokens).toBe(200)
+    expect(sessRep.turns[0].steps[0].totalTokens).toBe(1150)
   })
 })

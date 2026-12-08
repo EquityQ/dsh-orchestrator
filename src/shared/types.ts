@@ -110,6 +110,7 @@ export interface ModelPricingRule {
   inputPerMillion: number
   outputPerMillion: number
   cacheReadPerMillion: number
+  cacheWritePerMillion?: number
   label?: string
 }
 
@@ -384,7 +385,9 @@ export interface UsageModelStats {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  totalInputTokens: number
   totalTokens: number
+  cacheHitRate: number
   avgDurationMs: number
   rolesUsed: StageRole[]
   modesUsed: OrchestrationMode[]
@@ -399,6 +402,9 @@ export interface UsageRoleStats {
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  totalInputTokens: number
   totalTokens: number
   avgDurationMs: number
   sharePct: number
@@ -411,6 +417,9 @@ export interface UsageTimelineBucket {
   calls: number
   inputTokens: number
   outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  totalInputTokens: number
   totalTokens: number
   byRole: Record<StageRole, number>
 }
@@ -426,6 +435,8 @@ export interface TurnAttributionStep {
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
+  cacheWriteTokens: number
+  totalInputTokens: number
   totalTokens: number
   durationMs: number
   status: 'completed' | 'failed' | 'aborted'
@@ -450,6 +461,8 @@ export interface TurnAttributionRecord {
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
+  cacheWriteTokens: number
+  totalInputTokens: number
   totalDurationMs: number
   verdict?: ReviewVerdict
   score?: number
@@ -471,6 +484,7 @@ export interface UsageAnalyticsReport {
     outputTokens: number
     cacheReadTokens: number
     cacheWriteTokens: number
+    totalInputTokens: number
     totalTokens: number
     avgDurationMs: number
     cacheHitRate: number

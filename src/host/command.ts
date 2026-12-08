@@ -1,4 +1,4 @@
-import { isFollowPlannerRef } from '../shared/defaults.js'
+import { computeActualTotalTokens, isFollowPlannerRef } from '../shared/defaults.js'
 import type { ModelSelectionRef, OrchestrationMode, RunRecord } from '../shared/types.js'
 import type { DshCommandsService, DshContext } from './dsh-types.js'
 import type { OrchestratorEngine } from './engine.js'
@@ -31,11 +31,13 @@ function resolveSessionWorkspace(ctx: DshContext, session: unknown, engine: Orch
 }
 
 function formatRunOutcome(run: RunRecord): string {
+  const actualTotal = computeActualTotalTokens(run.totalUsage)
+  const cached = (run.totalUsage.cacheReadTokens || 0) + (run.totalUsage.cacheWriteTokens || 0)
   const lines: string[] = [
     `[Orchestrator] ${run.title}`,
     `Run ID: ${run.id}`,
     `Mode: ${run.mode} | Status: ${run.status}${run.finalVerdict ? ` | Verdict: ${run.finalVerdict}` : ''}`,
-    `Stages: ${run.stages.length} | Tokens: ${run.totalUsage.totalTokens}`,
+    `Stages: ${run.stages.length} | Tokens: ${actualTotal}${cached > 0 ? ` (cached: ${cached})` : ''}`,
   ]
   if (run.modifiedFiles.length > 0) {
     lines.push(`Modified files (${run.modifiedFiles.length}): ${run.modifiedFiles.join(', ')}`)

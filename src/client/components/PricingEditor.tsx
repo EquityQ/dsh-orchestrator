@@ -90,6 +90,9 @@ export function PricingEditor({
       inputPerMillion: found.inputPerMillion,
       outputPerMillion: found.outputPerMillion,
       cacheReadPerMillion: found.cacheReadPerMillion,
+      ...(found.cacheWritePerMillion !== undefined
+        ? { cacheWritePerMillion: found.cacheWritePerMillion }
+        : {}),
       label: found.label,
     })
   }
@@ -260,6 +263,7 @@ export function PricingEditor({
                 <th>{t('pricing.colInput')}</th>
                 <th>{t('pricing.colOutput')}</th>
                 <th>{t('pricing.colCache')}</th>
+                <th>{t('pricing.colCacheWrite')}</th>
                 <th style={{ width: 32 }} />
               </tr>
             </thead>
@@ -333,6 +337,22 @@ export function PricingEditor({
                       onChange={e =>
                         updateRule(rule.id, { cacheReadPerMillion: parseNum(e.target.value) })
                       }
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      className="dsh-orch-input dsh-orch-pricing-num"
+                      placeholder={String(rule.inputPerMillion)}
+                      value={rule.cacheWritePerMillion ?? ''}
+                      onChange={e => {
+                        const val = e.target.value
+                        updateRule(rule.id, {
+                          cacheWritePerMillion: val === '' ? undefined : parseNum(val),
+                        })
+                      }}
                     />
                   </td>
                   <td>

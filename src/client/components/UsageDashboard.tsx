@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { computeActualTotalTokens, computeTotalInputTokens } from '../../shared/defaults.js'
 import { formatCost } from '../../shared/pricing.js'
 import type {
   OrchestrationMode,
@@ -23,9 +24,30 @@ interface UsageDashboardProps {
 }
 
 export function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
-  return String(n)
+  const safe = Number.isFinite(n) && n > 0 ? Math.round(n) : 0
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(2)}M`
+  if (safe >= 1_000) return `${(safe / 1_000).toFixed(1)}k`
+  return String(safe)
+}
+
+export function buildTokenBreakdownTooltip(
+  t: TranslateFn,
+  usage: {
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens: number
+    cacheWriteTokens?: number
+    totalTokens?: number
+  },
+): string {
+  const cacheWrite = usage.cacheWriteTokens ?? 0
+  return t('usage.tokenBreakdownTooltip', {
+    total: computeActualTotalTokens(usage),
+    uncachedIn: usage.inputTokens,
+    cacheRead: usage.cacheReadTokens,
+    cacheWrite,
+    out: usage.outputTokens,
+  })
 }
 
 export function formatDurationCompact(ms: number): string {
@@ -118,7 +140,7 @@ function TimelineChart({
             return (
               <g key={b.bucket}>
                 <title>
-                  {`${b.bucket}: ${b.totalTokens} tokens (${b.calls} calls) · P:${b.byRole.planner} E:${b.byRole.executor} R:${b.byRole.reviewer}`}
+                  {`${b.bucket}: ${b.totalTokens} tokens (In:${b.totalInputTokens ?? computeTotalInputTokens(b)}, Cache:${(b.cacheReadTokens ?? 0) + (b.cacheWriteTokens ?? 0)}, Out:${b.outputTokens}, ${b.calls} calls) · P:${b.byRole.planner} E:${b.byRole.executor} R:${b.byRole.reviewer}`}
                 </title>
                 {rH > 0 && <rect x={x} y={yR} width={barW} height={rH} rx={2} fill="#8b5cf6" opacity={0.88} />}
                 {eH > 0 && <rect x={x} y={yE} width={barW} height={eH} rx={2} fill="#0ea57a" opacity={0.88} />}
@@ -226,7 +248,12 @@ function TurnRow({
               {formatCost(turn.estimatedCost, turn.costCurrency, true)}
             </span>
           )}
-          <span style={{ fontFamily: 'var(--orch-mono)' }}>{formatTokens(turn.totalTokens)} tok</span>
+          <span
+            style={{ fontFamily: 'var(--orch-mono)' }}
+            title={buildTokenBreakdownTooltip(t, turn)}
+          >
+            {formatTokens(turn.totalTokens)} tok
+          </span>
           <span>{formatDurationCompact(turn.totalDurationMs)}</span>
         </div>
       </button>
@@ -242,51 +269,62 @@ function TurnRow({
             background: 'var(--orch-card)',
           }}
         >
-          {turn.steps.map(step => (
-            <div
-              key={step.id}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                flexWrap: 'wrap',
-                fontSize: 12,
-                padding: '5px 8px',
-                borderRadius: 7,
-                background: 'var(--orch-surface)',
-                border: '1px solid var(--orch-border)',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                <span className="dsh-orch-badge">R{step.round}</span>
-                <span style={{ fontWeight: 600 }}>{t(`role.${step.role}`)}</span>
-                <span style={{ fontFamily: 'var(--orch-mono)', fontSize: 11.5 }}>
-                  {step.provider}/{step.model}
-                  {step.reasoningEffort ? ` · ${step.reasoningEffort}` : ''}
-                </span>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--orch-mono)', fontSize: 11.5, color: 'var(--orch-text-2)' }}>
-                {step.costMatched && (
-                  <span style={{ color: 'var(--orch-brand)', fontWeight: 550 }}>
-                    {formatCost(step.estimatedCost, step.costCurrency, true)}
+          {turn.steps.map(step => {
+            const stepTotalIn = step.totalInputTokens ?? computeTotalInputTokens(step)
+            const stepCache = step.cacheReadTokens + (step.cacheWriteTokens ?? 0)
+            return (
+              <div
+                key={step.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  fontSize: 12,
+                  padding: '5px 8px',
+                  borderRadius: 7,
+                  background: 'var(--orch-surface)',
+                  border: '1px solid var(--orch-border)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                  <span className="dsh-orch-badge">R{step.round}</span>
+                  <span style={{ fontWeight: 600 }}>{t(`role.${step.role}`)}</span>
+                  <span style={{ fontFamily: 'var(--orch-mono)', fontSize: 11.5 }}>
+                    {step.provider}/{step.model}
+                    {step.reasoningEffort ? ` · ${step.reasoningEffort}` : ''}
                   </span>
-                )}
-                <span>
-                  {formatTokens(step.inputTokens)}↑ / {formatTokens(step.outputTokens)}↓
-                </span>
-                <span>{formatDurationCompact(step.durationMs)}</span>
-                {step.verdict && (
-                  <span
-                    className="dsh-orch-badge"
-                    data-tone={step.verdict === 'APPROVE' ? 'success' : 'warn'}
-                  >
-                    {step.verdict}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--orch-mono)', fontSize: 11.5, color: 'var(--orch-text-2)' }}>
+                  {step.costMatched && (
+                    <span style={{ color: 'var(--orch-brand)', fontWeight: 550 }}>
+                      {formatCost(step.estimatedCost, step.costCurrency, true)}
+                    </span>
+                  )}
+                  <span title={buildTokenBreakdownTooltip(t, step)}>
+                    {formatTokens(stepTotalIn)}↑
+                    {stepCache > 0 && (
+                      <span style={{ color: 'var(--orch-text-3)', marginLeft: 3 }}>
+                        ({t('usage.cachedInline', { cache: formatTokens(stepCache) })})
+                      </span>
+                    )}
+                    {' / '}
+                    {formatTokens(step.outputTokens)}↓ · {formatTokens(step.totalTokens)}
                   </span>
-                )}
+                  <span>{formatDurationCompact(step.durationMs)}</span>
+                  {step.verdict && (
+                    <span
+                      className="dsh-orch-badge"
+                      data-tone={step.verdict === 'APPROVE' ? 'success' : 'warn'}
+                    >
+                      {step.verdict}
+                    </span>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </div>
@@ -369,8 +407,10 @@ export function UsageDashboard({
       'model',
       'effort',
       'inputTokens',
-      'outputTokens',
       'cacheReadTokens',
+      'cacheWriteTokens',
+      'totalInputTokens',
+      'outputTokens',
       'totalTokens',
       'estimatedCost',
       'costCurrency',
@@ -394,8 +434,10 @@ export function UsageDashboard({
             step.model,
             step.reasoningEffort ?? '',
             step.inputTokens,
-            step.outputTokens,
             step.cacheReadTokens,
+            step.cacheWriteTokens ?? 0,
+            step.totalInputTokens ?? computeTotalInputTokens(step),
+            step.outputTokens,
             step.totalTokens,
             step.costMatched ? step.estimatedCost : '',
             step.costCurrency,
@@ -564,29 +606,46 @@ export function UsageDashboard({
         </div>
       </div>
 
-      {report && (
+      {report && (() => {
+        const totals = report.totals
+        const totalInput = totals.totalInputTokens ?? computeTotalInputTokens(totals)
+        const cacheTotal = totals.cacheReadTokens + totals.cacheWriteTokens
+        const totalsTooltip = buildTokenBreakdownTooltip(t, totals)
+        return (
         <>
           {/* KPI Cards */}
           <div className="dsh-orch-kpi-grid">
             <div className="dsh-orch-kpi-card">
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-3)' }}>{t('usage.kpiTokens')}</div>
-              <div className="dsh-orch-kpi-val">{formatTokens(report.totals.totalTokens)}</div>
+              <div className="dsh-orch-kpi-val" title={totalsTooltip}>
+                {formatTokens(totals.totalTokens)}
+              </div>
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-2)' }}>
                 {t('usage.kpiInOut', {
-                  in: formatTokens(report.totals.inputTokens),
-                  out: formatTokens(report.totals.outputTokens),
+                  in: formatTokens(totalInput),
+                  out: formatTokens(totals.outputTokens),
                 })}
               </div>
+              {cacheTotal > 0 && (
+                <div style={{ fontSize: 11, color: 'var(--orch-text-3)' }}>
+                  {totals.cacheWriteTokens > 0
+                    ? t('usage.kpiCacheIncludedRW', {
+                        read: formatTokens(totals.cacheReadTokens),
+                        write: formatTokens(totals.cacheWriteTokens),
+                      })
+                    : t('usage.kpiCacheIncluded', { cache: formatTokens(cacheTotal) })}
+                </div>
+              )}
             </div>
 
             <div className="dsh-orch-kpi-card">
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-3)' }}>{t('usage.kpiCost')}</div>
               <div className="dsh-orch-kpi-val">
-                {report.totals.pricedCalls > 0
-                  ? formatCost(report.totals.estimatedCost, report.totals.costCurrency, true)
+                {totals.pricedCalls > 0
+                  ? formatCost(totals.estimatedCost, totals.costCurrency, true)
                   : '—'}
               </div>
-              {report.totals.pricedCalls === 0 && onOpenPricing ? (
+              {totals.pricedCalls === 0 && onOpenPricing ? (
                 <button
                   type="button"
                   onClick={onOpenPricing}
@@ -606,8 +665,8 @@ export function UsageDashboard({
               ) : (
                 <div style={{ fontSize: 11.5, color: 'var(--orch-text-2)' }}>
                   {t('usage.kpiCostCoverage', {
-                    priced: report.totals.pricedCalls,
-                    total: report.totals.calls,
+                    priced: totals.pricedCalls,
+                    total: totals.calls,
                   })}
                 </div>
               )}
@@ -615,19 +674,27 @@ export function UsageDashboard({
 
             <div className="dsh-orch-kpi-card">
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-3)' }}>{t('usage.kpiCache')}</div>
-              <div className="dsh-orch-kpi-val">{Math.round(report.totals.cacheHitRate * 100)}%</div>
+              <div className="dsh-orch-kpi-val">{Math.round(totals.cacheHitRate * 100)}%</div>
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-2)' }}>
-                {t('usage.kpiCacheRead', { read: formatTokens(report.totals.cacheReadTokens) })}
+                {totals.cacheWriteTokens > 0
+                  ? t('usage.kpiCacheReadWrite', {
+                      read: formatTokens(totals.cacheReadTokens),
+                      write: formatTokens(totals.cacheWriteTokens),
+                    })
+                  : t('usage.kpiCacheRead', {
+                      read: formatTokens(totals.cacheReadTokens),
+                      totalIn: formatTokens(totalInput),
+                    })}
               </div>
             </div>
 
             <div className="dsh-orch-kpi-card">
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-3)' }}>{t('usage.kpiCalls')}</div>
-              <div className="dsh-orch-kpi-val">{report.totals.calls}</div>
+              <div className="dsh-orch-kpi-val">{totals.calls}</div>
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-2)' }}>
                 {t('usage.kpiAvgLatency', {
-                  ms: formatDurationCompact(report.totals.avgDurationMs),
-                  turns: report.totals.turns,
+                  ms: formatDurationCompact(totals.avgDurationMs),
+                  turns: totals.turns,
                 })}
               </div>
             </div>
@@ -635,9 +702,9 @@ export function UsageDashboard({
             <div className="dsh-orch-kpi-card">
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-3)' }}>{t('usage.kpiApproval')}</div>
               <div className="dsh-orch-kpi-val">
-                {report.totals.firstPassApprovalRate === null
+                {totals.firstPassApprovalRate === null
                   ? '—'
-                  : `${Math.round(report.totals.firstPassApprovalRate * 100)}%`}
+                  : `${Math.round(totals.firstPassApprovalRate * 100)}%`}
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--orch-text-2)' }}>
                 {t('usage.kpiModelsActive', { count: report.byModel.length })}
@@ -658,8 +725,8 @@ export function UsageDashboard({
                       <th>{t('usage.colModel')}</th>
                       <th>{t('usage.colCalls')}</th>
                       <th>{t('usage.colInput')}</th>
-                      <th>{t('usage.colOutput')}</th>
                       {!compact && <th>{t('usage.colCache')}</th>}
+                      <th>{t('usage.colOutput')}</th>
                       <th>{t('usage.colTotal')}</th>
                       <th>{t('usage.colCost')}</th>
                       <th>{t('usage.colShare')}</th>
@@ -668,47 +735,73 @@ export function UsageDashboard({
                     </tr>
                   </thead>
                   <tbody>
-                    {report.byModel.map(m => (
-                      <tr key={`${m.provider}::${m.model}`}>
-                        <td style={{ fontFamily: 'var(--orch-mono)', fontWeight: 550 }}>
-                          {m.provider}/{m.model}
-                        </td>
-                        <td>{m.calls}</td>
-                        <td>{formatTokens(m.inputTokens)}</td>
-                        <td>{formatTokens(m.outputTokens)}</td>
-                        {!compact && <td>{formatTokens(m.cacheReadTokens)}</td>}
-                        <td style={{ fontWeight: 600 }}>{formatTokens(m.totalTokens)}</td>
-                        <td
-                          style={{ fontFamily: 'var(--orch-mono)' }}
-                          title={m.matchedRuleLabel ?? undefined}
-                        >
-                          {formatCost(m.estimatedCost, m.costCurrency, m.costMatched)}
-                        </td>
-                        <td>
-                          <span className="dsh-orch-share-bar">
-                            <span
-                              style={{
-                                display: 'block',
-                                height: '100%',
-                                width: `${Math.min(100, m.sharePct)}%`,
-                                background: 'var(--orch-brand)',
-                              }}
-                            />
-                          </span>
-                          <span>{m.sharePct}%</span>
-                        </td>
-                        {!compact && <td>{formatDurationCompact(m.avgDurationMs)}</td>}
-                        <td>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            {m.rolesUsed.map((r: StageRole) => (
-                              <span key={r} className="dsh-orch-badge">
-                                {r === 'planner' ? 'P' : r === 'executor' ? 'E' : 'R'}
-                              </span>
-                            ))}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                    {report.byModel.map(m => {
+                      const mTotalIn = m.totalInputTokens ?? computeTotalInputTokens(m)
+                      const mHitRate =
+                        m.cacheHitRate ??
+                        (mTotalIn > 0 ? Math.min(1, m.cacheReadTokens / mTotalIn) : 0)
+                      const mInputTooltip = t('usage.inputBreakdownTooltip', {
+                        totalIn: mTotalIn,
+                        uncachedIn: m.inputTokens,
+                        cacheRead: m.cacheReadTokens,
+                        cacheWrite: m.cacheWriteTokens,
+                      })
+                      const mTokenTooltip = buildTokenBreakdownTooltip(t, m)
+                      return (
+                        <tr key={`${m.provider}::${m.model}`}>
+                          <td style={{ fontFamily: 'var(--orch-mono)', fontWeight: 550 }}>
+                            {m.provider}/{m.model}
+                          </td>
+                          <td>{m.calls}</td>
+                          <td title={mInputTooltip}>{formatTokens(mTotalIn)}</td>
+                          {!compact && (
+                            <td title={mInputTooltip}>
+                              {m.cacheWriteTokens > 0
+                                ? t('usage.cacheRWShort', {
+                                    read: formatTokens(m.cacheReadTokens),
+                                    write: formatTokens(m.cacheWriteTokens),
+                                  })
+                                : m.cacheReadTokens > 0
+                                  ? `${formatTokens(m.cacheReadTokens)} (${Math.round(mHitRate * 100)}%)`
+                                  : '0'}
+                            </td>
+                          )}
+                          <td>{formatTokens(m.outputTokens)}</td>
+                          <td style={{ fontWeight: 600 }} title={mTokenTooltip}>
+                            {formatTokens(m.totalTokens)}
+                          </td>
+                          <td
+                            style={{ fontFamily: 'var(--orch-mono)' }}
+                            title={m.matchedRuleLabel ?? undefined}
+                          >
+                            {formatCost(m.estimatedCost, m.costCurrency, m.costMatched)}
+                          </td>
+                          <td>
+                            <span className="dsh-orch-share-bar">
+                              <span
+                                style={{
+                                  display: 'block',
+                                  height: '100%',
+                                  width: `${Math.min(100, m.sharePct)}%`,
+                                  background: 'var(--orch-brand)',
+                                }}
+                              />
+                            </span>
+                            <span>{m.sharePct}%</span>
+                          </td>
+                          {!compact && <td>{formatDurationCompact(m.avgDurationMs)}</td>}
+                          <td>
+                            <div style={{ display: 'flex', gap: 4 }}>
+                              {m.rolesUsed.map((r: StageRole) => (
+                                <span key={r} className="dsh-orch-badge">
+                                  {r === 'planner' ? 'P' : r === 'executor' ? 'E' : 'R'}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -731,7 +824,8 @@ export function UsageDashboard({
             )}
           </div>
         </>
-      )}
+        )
+      })()}
     </div>
   )
 }

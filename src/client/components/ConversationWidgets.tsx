@@ -9,7 +9,12 @@ import { setSessionOverride } from '../api.js'
 import type { TranslateFn } from '../i18n.js'
 import { OrchestratorMark } from '../icons.js'
 import { sessionUsageStore } from '../session-store.js'
-import { formatDurationCompact, formatTokens, UsageDashboard } from './UsageDashboard.js'
+import {
+  buildTokenBreakdownTooltip,
+  formatDurationCompact,
+  formatTokens,
+  UsageDashboard,
+} from './UsageDashboard.js'
 
 function useSessionUsage(sessionId?: string): SessionUsageReport | undefined {
   const [report, setReport] = useState<SessionUsageReport | undefined>(() =>
@@ -66,7 +71,10 @@ export function TurnAttributionStrip({
       {turnRec.steps.map((step, idx) => (
         <Fragment key={step.id}>
           {idx > 0 && <span style={{ opacity: 0.45 }}>→</span>}
-          <span className="dsh-orch-turn-strip-pill">
+          <span
+            className="dsh-orch-turn-strip-pill"
+            title={buildTokenBreakdownTooltip(t, step)}
+          >
             <strong>{roleShort(step)}</strong>
             <span>{step.model}</span>
             <span style={{ opacity: 0.65 }}>{formatTokens(step.totalTokens)}</span>
@@ -84,7 +92,10 @@ export function TurnAttributionStrip({
         </span>
       )}
 
-      <span style={{ fontFamily: 'var(--orch-mono)', marginLeft: 'auto' }}>
+      <span
+        style={{ fontFamily: 'var(--orch-mono)', marginLeft: 'auto' }}
+        title={buildTokenBreakdownTooltip(t, turnRec)}
+      >
         {formatTokens(turnRec.totalTokens)}
         {turnRec.pricedSteps > 0
           ? ` · ${formatCost(turnRec.estimatedCost, turnRec.costCurrency, true)}`
@@ -472,11 +483,24 @@ export function SessionSidebarPanel({
               gap: 8,
             }}
           >
-            <div className="dsh-orch-kpi-card" style={{ padding: '10px 12px' }}>
+            <div
+              className="dsh-orch-kpi-card"
+              style={{ padding: '10px 12px' }}
+              title={buildTokenBreakdownTooltip(t, report.totals)}
+            >
               <div style={{ fontSize: 11, color: 'var(--orch-text-3)' }}>{t('usage.kpiTokens')}</div>
               <div style={{ fontSize: 16, fontWeight: 650, fontFamily: 'var(--orch-mono)' }}>
                 {formatTokens(report.totals.totalTokens)}
               </div>
+              {report.totals.cacheReadTokens + report.totals.cacheWriteTokens > 0 && (
+                <div style={{ fontSize: 10.5, color: 'var(--orch-text-3)' }}>
+                  {t('usage.cachedInline', {
+                    cache: formatTokens(
+                      report.totals.cacheReadTokens + report.totals.cacheWriteTokens,
+                    ),
+                  })}
+                </div>
+              )}
             </div>
             <div className="dsh-orch-kpi-card" style={{ padding: '10px 12px' }}>
               <div style={{ fontSize: 11, color: 'var(--orch-text-3)' }}>{t('usage.kpiCalls')}</div>
@@ -503,7 +527,10 @@ export function SessionSidebarPanel({
                   </span>
                   <span className="dsh-orch-badge">{t('usage.turnLabel', { turn: turn.turn })}</span>
                 </div>
-                <span style={{ fontFamily: 'var(--orch-mono)', fontSize: 11, color: 'var(--orch-text-3)' }}>
+                <span
+                  style={{ fontFamily: 'var(--orch-mono)', fontSize: 11, color: 'var(--orch-text-3)' }}
+                  title={buildTokenBreakdownTooltip(t, turn)}
+                >
                   {formatTokens(turn.totalTokens)}
                   {turn.pricedSteps > 0
                     ? ` · ${formatCost(turn.estimatedCost, turn.costCurrency, true)}`
@@ -540,7 +567,10 @@ export function SessionSidebarPanel({
                         {step.provider}/{step.model}
                       </span>
                     </span>
-                    <span style={{ fontFamily: 'var(--orch-mono)', color: 'var(--orch-text-3)' }}>
+                    <span
+                      style={{ fontFamily: 'var(--orch-mono)', color: 'var(--orch-text-3)' }}
+                      title={buildTokenBreakdownTooltip(t, step)}
+                    >
                       {step.costMatched
                         ? `${formatCost(step.estimatedCost, step.costCurrency, true)} · `
                         : ''}

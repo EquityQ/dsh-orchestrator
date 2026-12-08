@@ -113,6 +113,7 @@ export interface DshLlmUsage {
   cacheReadTokens?: number
   cacheWriteTokens?: number
   totalTokens?: number
+  reasoningTokens?: number
 }
 
 export type DshLlmStreamChunk =

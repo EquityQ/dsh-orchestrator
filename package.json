@@ -1,6 +1,6 @@
 {
   "name": "dsh-multi-orchestrator",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Native multi-layer AI orchestration plugin for DeepSeek Harness (DSH): reuse DSH-configured models across Think/Execute (2-layer) and Think/Execute/Review (3-layer) pipelines with a native Workbench UI.",
   "type": "module",
   "license": "MIT",

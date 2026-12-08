@@ -224,7 +224,10 @@ function makeMockLlm() {
         yield { type: 'text-delta', index: 1, text: chunk }
       }
       yield { type: 'block-end', index: 1, block: { type: 'text', text: reply } }
-      yield { type: 'usage', usage: { inputTokens: 420, outputTokens: 280, totalTokens: 700 } }
+      yield {
+        type: 'usage',
+        usage: { inputTokens: 420, outputTokens: 280, cacheReadTokens: 320, totalTokens: 1020 },
+      }
       yield { type: 'finish', reason: { kind: 'stop' } }
     },
   }
@@ -254,8 +257,8 @@ if (seedLedger.listEntries().length === 0) {
       inputTokens: 1450,
       outputTokens: 620,
       cacheReadTokens: 800,
-      cacheWriteTokens: 0,
-      totalTokens: 2070,
+      cacheWriteTokens: 400,
+      totalTokens: 3270,
       durationMs: 2400,
       status: 'completed',
     },
@@ -275,7 +278,7 @@ if (seedLedger.listEntries().length === 0) {
       outputTokens: 1850,
       cacheReadTokens: 2100,
       cacheWriteTokens: 0,
-      totalTokens: 5050,
+      totalTokens: 7150,
       durationMs: 4100,
       status: 'completed',
     },
@@ -296,7 +299,7 @@ if (seedLedger.listEntries().length === 0) {
       outputTokens: 540,
       cacheReadTokens: 1500,
       cacheWriteTokens: 0,
-      totalTokens: 3140,
+      totalTokens: 4640,
       durationMs: 2900,
       status: 'completed',
       verdict: 'APPROVE',
@@ -318,7 +321,7 @@ if (seedLedger.listEntries().length === 0) {
       outputTokens: 340,
       cacheReadTokens: 450,
       cacheWriteTokens: 0,
-      totalTokens: 1320,
+      totalTokens: 1770,
       durationMs: 1650,
       status: 'completed',
     },
@@ -338,7 +341,7 @@ if (seedLedger.listEntries().length === 0) {
       outputTokens: 920,
       cacheReadTokens: 1200,
       cacheWriteTokens: 0,
-      totalTokens: 3020,
+      totalTokens: 4220,
       durationMs: 2800,
       status: 'completed',
     },

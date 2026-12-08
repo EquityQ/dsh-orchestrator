@@ -18,6 +18,7 @@ export interface PricingPreset {
   inputPerMillion: number
   outputPerMillion: number
   cacheReadPerMillion: number
+  cacheWritePerMillion?: number
   label: string
 }
 
@@ -75,6 +76,7 @@ export const PRICING_PRESETS: PricingPreset[] = [
     inputPerMillion: 3,
     outputPerMillion: 15,
     cacheReadPerMillion: 0.3,
+    cacheWritePerMillion: 3.75,
     label: 'Claude Sonnet Ref',
   },
   {
@@ -126,6 +128,11 @@ export function normalizePricingRule(raw: unknown, fallbackIndex = 0): ModelPric
       ? obj.label.trim().slice(0, 80)
       : undefined
 
+  const hasCacheWrite =
+    obj.cacheWritePerMillion !== undefined &&
+    obj.cacheWritePerMillion !== null &&
+    obj.cacheWritePerMillion !== ''
+
   return {
     id,
     provider: cleanProvider,
@@ -134,6 +141,7 @@ export function normalizePricingRule(raw: unknown, fallbackIndex = 0): ModelPric
     inputPerMillion: clampPrice(obj.inputPerMillion),
     outputPerMillion: clampPrice(obj.outputPerMillion),
     cacheReadPerMillion: clampPrice(obj.cacheReadPerMillion),
+    ...(hasCacheWrite ? { cacheWritePerMillion: clampPrice(obj.cacheWritePerMillion) } : {}),
     ...(label ? { label } : {}),
   }
 }
@@ -244,7 +252,12 @@ export function convertCurrency(
 }
 
 export function estimateTokenCost(
-  usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number },
+  usage: {
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens: number
+    cacheWriteTokens?: number
+  },
   provider: string,
   model: string,
   pricing: PricingConfig,
@@ -258,10 +271,14 @@ export function estimateTokenCost(
   const input = Math.max(0, usage.inputTokens || 0)
   const output = Math.max(0, usage.outputTokens || 0)
   const cacheRead = Math.max(0, usage.cacheReadTokens || 0)
+  const cacheWrite = Math.max(0, usage.cacheWriteTokens || 0)
+  const cacheWriteRate =
+    rule.cacheWritePerMillion !== undefined ? rule.cacheWritePerMillion : rule.inputPerMillion
   const rawCost =
     (input * rule.inputPerMillion +
       output * rule.outputPerMillion +
-      cacheRead * rule.cacheReadPerMillion) /
+      cacheRead * rule.cacheReadPerMillion +
+      cacheWrite * cacheWriteRate) /
     1_000_000
 
   return {

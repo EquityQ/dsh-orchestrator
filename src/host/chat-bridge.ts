@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
+  addUsage,
+  createEmptyUsage,
   getModelsForMode,
   isFollowPlannerRef,
   ORCHESTRATOR_MODEL_THREE_LAYER,
@@ -2010,11 +2012,7 @@ export class ChatOrchestratorBridge {
       ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     }
 
-    let inputTokens = 0
-    let outputTokens = 0
-    let cacheReadTokens = 0
-    let cacheWriteTokens = 0
-    let totalTokens = 0
+    let usage = createEmptyUsage()
     let streamStatus: 'completed' | 'failed' | 'aborted' = 'completed'
 
     try {
@@ -2048,14 +2046,7 @@ export class ChatOrchestratorBridge {
       const ownerKey = `${route.provider}\0${route.model}`
       for await (const chunk of underlyingStream) {
         if (chunk.type === 'usage') {
-          inputTokens += chunk.usage.inputTokens ?? 0
-          outputTokens += chunk.usage.outputTokens ?? 0
-          cacheReadTokens += chunk.usage.cacheReadTokens ?? 0
-          cacheWriteTokens += chunk.usage.cacheWriteTokens ?? 0
-          const deltaTotal =
-            chunk.usage.totalTokens ??
-            (chunk.usage.inputTokens ?? 0) + (chunk.usage.outputTokens ?? 0)
-          totalTokens += deltaTotal
+          usage = addUsage(usage, chunk.usage)
         } else if (chunk.type === 'finish') {
           if (chunk.reason.kind === 'aborted') streamStatus = 'aborted'
           else if (chunk.reason.kind === 'error') streamStatus = 'failed'
@@ -2096,11 +2087,11 @@ export class ChatOrchestratorBridge {
         provider: route.provider,
         model: route.model,
         ...(targetEffort ? { reasoningEffort: targetEffort } : {}),
-        inputTokens,
-        outputTokens,
-        cacheReadTokens,
-        cacheWriteTokens,
-        totalTokens: totalTokens || inputTokens + outputTokens,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheWriteTokens: usage.cacheWriteTokens,
+        totalTokens: usage.totalTokens,
         durationMs: Math.max(0, Date.now() - startedAt),
         status: streamStatus,
       })

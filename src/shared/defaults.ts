@@ -134,22 +134,55 @@ export function createEmptyUsage(): TokenUsage {
   }
 }
 
-export function addUsage(base: TokenUsage, delta?: Partial<TokenUsage>): TokenUsage {
-  if (!delta) return base
-  const inputTokens = base.inputTokens + (delta.inputTokens ?? 0)
-  const outputTokens = base.outputTokens + (delta.outputTokens ?? 0)
-  const cacheReadTokens = base.cacheReadTokens + (delta.cacheReadTokens ?? 0)
-  const cacheWriteTokens = base.cacheWriteTokens + (delta.cacheWriteTokens ?? 0)
-  const deltaTotal =
-    delta.totalTokens !== undefined
-      ? delta.totalTokens
-      : (delta.inputTokens ?? 0) + (delta.outputTokens ?? 0)
+function sanitizeTokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+}
+
+export function computeTotalInputTokens(usage?: Partial<TokenUsage>): number {
+  return (
+    sanitizeTokenCount(usage?.inputTokens) +
+    sanitizeTokenCount(usage?.cacheReadTokens) +
+    sanitizeTokenCount(usage?.cacheWriteTokens)
+  )
+}
+
+export function computeActualTotalTokens(usage?: Partial<TokenUsage>): number {
+  const componentSum =
+    sanitizeTokenCount(usage?.inputTokens) +
+    sanitizeTokenCount(usage?.outputTokens) +
+    sanitizeTokenCount(usage?.cacheReadTokens) +
+    sanitizeTokenCount(usage?.cacheWriteTokens)
+  return Math.max(sanitizeTokenCount(usage?.totalTokens), componentSum)
+}
+
+export function normalizeTokenUsage(raw?: Partial<TokenUsage>): TokenUsage {
+  const inputTokens = sanitizeTokenCount(raw?.inputTokens)
+  const outputTokens = sanitizeTokenCount(raw?.outputTokens)
+  const cacheReadTokens = sanitizeTokenCount(raw?.cacheReadTokens)
+  const cacheWriteTokens = sanitizeTokenCount(raw?.cacheWriteTokens)
+  const totalTokens = Math.max(
+    sanitizeTokenCount(raw?.totalTokens),
+    inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
+  )
   return {
     inputTokens,
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    totalTokens: base.totalTokens + deltaTotal,
+    totalTokens,
+  }
+}
+
+export function addUsage(base: TokenUsage, delta?: Partial<TokenUsage>): TokenUsage {
+  const safeBase = normalizeTokenUsage(base)
+  if (!delta) return safeBase
+  const safeDelta = normalizeTokenUsage(delta)
+  return {
+    inputTokens: safeBase.inputTokens + safeDelta.inputTokens,
+    outputTokens: safeBase.outputTokens + safeDelta.outputTokens,
+    cacheReadTokens: safeBase.cacheReadTokens + safeDelta.cacheReadTokens,
+    cacheWriteTokens: safeBase.cacheWriteTokens + safeDelta.cacheWriteTokens,
+    totalTokens: safeBase.totalTokens + safeDelta.totalTokens,
   }
 }
 
@@ -355,7 +388,7 @@ export function summarizeRun(run: RunRecord): RunSummary {
     maxReviewRounds: run.maxReviewRounds,
     ...(run.finalVerdict ? { finalVerdict: run.finalVerdict } : {}),
     stageCount: run.stages.length,
-    totalTokens: run.totalUsage.totalTokens,
+    totalTokens: computeActualTotalTokens(run.totalUsage),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),

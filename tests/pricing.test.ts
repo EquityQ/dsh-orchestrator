@@ -266,4 +266,93 @@ describe('Pricing utilities and UsageLedgerStore cost estimation', () => {
     expect(sessRep.turns[0].steps[0].costMatched).toBe(true)
     expect(sessRep.turns[0].steps[2].costMatched).toBe(false)
   })
+
+  it('prices cacheWriteTokens with explicit cacheWritePerMillion or falls back to inputPerMillion', () => {
+    const dir = makeTempDir()
+    const store = new UsageLedgerStore(dir)
+    const now = Date.now()
+
+    const config = normalizePricingConfig({
+      displayCurrency: 'USD',
+      usdToCnyRate: 7.2,
+      rules: [
+        {
+          id: 'anthropic-explicit',
+          provider: 'anthropic',
+          model: 'claude-*',
+          currency: 'USD',
+          inputPerMillion: 3,
+          outputPerMillion: 15,
+          cacheReadPerMillion: 0.3,
+          cacheWritePerMillion: 3.75,
+        },
+        {
+          id: 'fallback-rule',
+          provider: 'openai',
+          model: '*',
+          currency: 'USD',
+          inputPerMillion: 2,
+          outputPerMillion: 8,
+          cacheReadPerMillion: 0.5,
+        },
+      ],
+    })
+
+    expect(config.rules[0].cacheWritePerMillion).toBe(3.75)
+    expect(config.rules[1].cacheWritePerMillion).toBeUndefined()
+
+    // Explicit cacheWritePerMillion: 1M*3 + 0 + 1M*0.3 + 1M*3.75 = $7.05
+    const explicitEst = estimateTokenCost(
+      {
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        cacheReadTokens: 1_000_000,
+        cacheWriteTokens: 1_000_000,
+      },
+      'anthropic',
+      'claude-sonnet',
+      config,
+    )
+    expect(explicitEst.cost).toBe(7.05)
+
+    // Omitted cacheWritePerMillion falls back to inputPerMillion: 1M*2 + 0 + 1M*0.5 + 1M*2 = $4.5
+    const fallbackEst = estimateTokenCost(
+      {
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        cacheReadTokens: 1_000_000,
+        cacheWriteTokens: 1_000_000,
+      },
+      'openai',
+      'gpt-5',
+      config,
+    )
+    expect(fallbackEst.cost).toBe(4.5)
+
+    // UsageLedgerStore includes cacheWriteTokens in aggregated cost
+    store.record({
+      timestamp: now - 2000,
+      source: 'chat',
+      mode: 'two-layer',
+      sessionId: 'sess-cw',
+      turn: 1,
+      turnPromptPreview: 'Cache write billing',
+      round: 1,
+      role: 'planner',
+      phase: 'planning',
+      provider: 'anthropic',
+      model: 'claude-sonnet',
+      inputTokens: 1_000_000,
+      outputTokens: 0,
+      cacheReadTokens: 1_000_000,
+      cacheWriteTokens: 1_000_000,
+      totalTokens: 3_000_000,
+      durationMs: 1000,
+      status: 'completed',
+    })
+
+    const rep = store.queryAnalytics({ range: 'all' }, now, config)
+    expect(rep.totals.estimatedCost).toBe(7.05)
+    expect(rep.totals.totalTokens).toBe(3_000_000)
+  })
 })

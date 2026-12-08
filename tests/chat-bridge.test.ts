@@ -719,7 +719,7 @@ describe('ChatOrchestratorBridge', () => {
 
     const report3 = env.usageLedger.getSessionReport('s-sep-3')
     expect(report3.totals.calls).toBe(3)
-    expect(report3.totals.totalTokens).toBe(600)
+    expect(report3.totals.totalTokens).toBe(720)
     expect(report3.turns).toHaveLength(1)
     expect(report3.turns[0].promptPreview).toBe('Three layer task')
     expect(report3.turns[0].verdict).toBe('APPROVE')
@@ -1441,5 +1441,102 @@ describe('ChatOrchestratorBridge', () => {
       .map(m => m.content.map(b => ('text' in b ? b.text : '')).join(''))
       .join('\n')
     expect(serializedToolCase).not.toContain('OLD_READ_NOISE')
+  })
+
+  it('includes cacheReadTokens and cacheWriteTokens in usage ledger without double-counting when totalTokens is omitted or already includes cache', async () => {
+    const env = createMockDshRuntime()
+    const adapter = env.adapters.get(ORCHESTRATOR_PROVIDER_ID)!
+    const agent = makeAgent('s-cache-usage', ORCHESTRATOR_MODEL_TWO_LAYER)
+    const msg: DshLlmMessage = {
+      id: 'u-cache-1',
+      role: 'user',
+      content: [{ type: 'text', text: 'Check cache accounting' }],
+      source: { kind: 'user' },
+    }
+
+    await env.runPreStep({
+      agent,
+      messages: [msg],
+      step: 1,
+      turn: 1,
+      modelSelection: agent.model!.current(),
+    })
+
+    // Stream 1: Anthropic-style usage omitting totalTokens, with cacheRead + cacheWrite
+    env.setStreamHandler(async function* (opts) {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: `Reply from ${opts.provider}/${opts.model}` }
+      yield {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'text', text: `Reply from ${opts.provider}/${opts.model}` },
+      }
+      yield {
+        type: 'usage',
+        usage: { inputTokens: 150, outputTokens: 50, cacheReadTokens: 600, cacheWriteTokens: 200 },
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })
+
+    const emittedChunks: DshLlmStreamChunk[] = []
+    for await (const c of adapter.stream({
+      provider: ORCHESTRATOR_PROVIDER_ID,
+      model: ORCHESTRATOR_MODEL_TWO_LAYER,
+      sessionId: 's-cache-usage',
+      messages: [msg],
+    })) {
+      emittedChunks.push(c)
+    }
+
+    // Raw yielded usage chunk must not be mutated
+    const yieldedUsage = emittedChunks.find(c => c.type === 'usage') as Extract<
+      DshLlmStreamChunk,
+      { type: 'usage' }
+    >
+    expect(yieldedUsage.usage.totalTokens).toBeUndefined()
+
+    // Stream 2: Provider already reports totalTokens including cache -> no double-counting
+    env.setStreamHandler(async function* (opts) {
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: `Exec from ${opts.provider}/${opts.model}` }
+      yield {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'text', text: `Exec from ${opts.provider}/${opts.model}` },
+      }
+      yield {
+        type: 'usage',
+        usage: {
+          inputTokens: 100,
+          outputTokens: 60,
+          cacheReadTokens: 340,
+          cacheWriteTokens: 0,
+          totalTokens: 500,
+        },
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })
+
+    await env.registeredTools.get('orchestrator_exit_plan_mode')!.def.execute(
+      { plan: '# Plan\n1. Verify' },
+      { agent },
+    )
+    for await (const _c of adapter.stream({
+      provider: ORCHESTRATOR_PROVIDER_ID,
+      model: ORCHESTRATOR_MODEL_TWO_LAYER,
+      sessionId: 's-cache-usage',
+      messages: [msg],
+    })) {
+      // consume
+    }
+
+    const rep = env.usageLedger.getSessionReport('s-cache-usage')
+    expect(rep.totals.calls).toBe(2)
+    expect(rep.totals.inputTokens).toBe(250)
+    expect(rep.totals.cacheReadTokens).toBe(940)
+    expect(rep.totals.cacheWriteTokens).toBe(200)
+    expect(rep.totals.totalInputTokens).toBe(1390)
+    // Call 1: 150+50+600+200 = 1000; Call 2: 500 -> total 1500 (no double-count)
+    expect(rep.totals.totalTokens).toBe(1500)
   })
 })
